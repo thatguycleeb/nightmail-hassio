@@ -54,8 +54,8 @@ FROM ${BUILD_FROM}
 
 # postgresql17-contrib is required: migration 065 runs CREATE EXTENSION pg_trgm.
 RUN apk add --no-cache nodejs postgresql17 postgresql17-contrib garage jq \
-    && addgroup -S nightmail \
-    && adduser -S -D -H -h /nonexistent -s /sbin/nologin -G nightmail nightmail
+    && addgroup -S -g 10001 nightmail \
+    && adduser -S -D -H -u 10001 -h /nonexistent -s /sbin/nologin -G nightmail nightmail
 
 # Layout is import.meta.url-relative, so it must be exactly this. Readable by
 # `nightmail`, not writable (root-owned). No USER is set: s6 needs root, and
@@ -69,8 +69,11 @@ COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightma
 
 WORKDIR /opt/nightmail
 ENV NODE_ENV=production
+# s6 stops services in parallel for at most this long (default 3 s). Postgres and
+# Garage wait for the API/worker to drain first, which needs more time.
+ENV S6_SERVICES_GRACETIME=40000
 
-# Phase 2 fills rootfs (s6 services, init scripts).
+# s6 services and init scripts.
 COPY rootfs /
 
 EXPOSE 8787

@@ -1,0 +1,15 @@
+#!/usr/bin/with-contenv bash
+set -euo pipefail
+# shellcheck source=../../../usr/lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+if [[ ! -r /data/garage/garage.toml ]]; then
+    nm_err "/data/garage/garage.toml is missing (init did not run?)"
+    sleep 5
+    exit 1
+fi
+
+# Garage logs every S3 request at info level, including the access key id.
+# Quieting that module keeps the key id out of the container log (and the noise down).
+export RUST_LOG="netapp=info,garage=info,garage_api_common=warn"
+nm_run_daemon TERM s6-setuidgid garage garage -c /data/garage/garage.toml server

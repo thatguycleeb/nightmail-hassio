@@ -1,0 +1,15 @@
+#!/usr/bin/with-contenv bash
+set -euo pipefail
+# shellcheck source=../../../usr/lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+# Loopback only. max_connections=100 covers the API and worker pools (~20 each).
+# SIGINT = fast shutdown (the service's down-signal file); nm_run_daemon holds it
+# back until the API and worker are gone.
+nm_run_daemon INT s6-setuidgid postgres postgres -D /data/postgres \
+    -c listen_addresses=127.0.0.1 \
+    -c port=5432 \
+    -c unix_socket_directories=/run/postgresql \
+    -c max_connections=100 \
+    -c shared_buffers=128MB \
+    -c logging_collector=off

@@ -1,0 +1,115 @@
+#!/usr/bin/with-contenv bash
+# Waits for Postgres and Garage, bootstraps both idempotently, migrates, then
+# execs the API. Any failure logs the step, sleeps and exits non-zero.
+set -Eeuo pipefail
+# shellcheck source=../../../usr/lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+STEP=startup
+on_error() {
+    nm_err "api: step '$STEP' failed"
+    sleep 5
+    exit 1
+}
+trap on_error ERR
+
+PG_SOCKET=/run/postgresql
+GARAGE_CONF=$NM_GARAGE_CONF
+BUCKET=nightmail
+WAIT_SECONDS=120
+
+garage_cli() { s6-setuidgid garage garage -c "$GARAGE_CONF" "$@"; }
+
+psql_admin() {
+    s6-setuidgid postgres psql -h "$PG_SOCKET" -U postgres -d postgres \
+        -v ON_ERROR_STOP=1 -X -q -At "$@"
+}
+
+bootstrap_postgres() {
+    local pw
+    pw=$(nm_secret pg_password)
+    # Statements carry the password, so keep them out of the server log on error.
+    psql_admin -v pw="$pw" <<'SQL'
+SET log_min_error_statement = 'panic';
+SELECT 'CREATE ROLE nightmail LOGIN'
+ WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'nightmail') \gexec
+ALTER ROLE nightmail WITH LOGIN PASSWORD :'pw';
+SELECT 'CREATE DATABASE nightmail OWNER nightmail'
+ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'nightmail') \gexec
+SQL
+}
+
+garage_node_id() {
+    local status
+    status=$(garage_cli status)
+    awk '/HEALTHY NODES/ {on=1; next} on && NF && $1 != "ID" {print $1; exit}' <<<"$status"
+}
+
+garage_layout_version() {
+    local layout
+    layout=$(garage_cli layout show)
+    sed -n 's/^Current cluster layout version: *//p' <<<"$layout"
+}
+
+bootstrap_garage_layout() {
+    local node version status
+    node=$(garage_node_id)
+    [[ -n $node ]] || { nm_err "api: could not read the Garage node id"; return 1; }
+    status=$(garage_cli status)
+    if grep -q 'NO ROLE ASSIGNED' <<<"$status"; then
+        nm_log "api: assigning the Garage layout (single node)"
+        version=$(garage_layout_version)
+        garage_cli layout assign -z dc1 -c 100GB "$node" >/dev/null
+        garage_cli layout apply --version "$((version + 1))" >/dev/null
+    fi
+}
+
+bootstrap_garage_bucket() {
+    local buckets info id
+    id=$(nm_secret s3_key_id)
+    buckets=$(garage_cli bucket list)
+    if ! grep -qw "$BUCKET" <<<"$buckets"; then
+        nm_log "api: creating bucket $BUCKET"
+        garage_cli bucket create "$BUCKET" >/dev/null
+    fi
+    if ! garage_cli key info "$id" >/dev/null 2>&1; then
+        nm_log "api: importing the S3 access key"
+        garage_cli key import --yes -n nightmail-app "$id" "$(nm_secret s3_secret)" >/dev/null
+    fi
+    info=$(garage_cli bucket info "$BUCKET")
+    if ! awk -v id="$id" 'index($0, id) && /RWO/ {found = 1} END {exit !found}' <<<"$info"; then
+        nm_log "api: granting the S3 key read/write/owner on $BUCKET"
+        garage_cli bucket allow --read --write --owner "$BUCKET" --key "$id" >/dev/null
+    fi
+}
+
+migrate() {
+    s6-setuidgid nightmail node /opt/nightmail/dist/migrate.js
+}
+
+STEP="load environment"
+rm -f "$NM_READY"
+nm_record_pid api
+nm_export_app_env
+cd /opt/nightmail
+
+STEP="wait for postgres"
+nm_wait_for "Postgres" "$WAIT_SECONDS" pg_isready -q -h 127.0.0.1 -p 5432 -U nightmail -d nightmail
+STEP="wait for garage"
+nm_wait_for "Garage" "$WAIT_SECONDS" garage_cli status
+
+STEP="postgres role and database"
+bootstrap_postgres
+STEP="garage layout"
+bootstrap_garage_layout
+STEP="garage bucket and key"
+bootstrap_garage_bucket
+STEP="database migrations"
+nm_log "api: running database migrations"
+migrate
+
+STEP="mark ready"
+touch "$NM_READY"
+trap - ERR
+nm_log "api: starting"
+exec s6-setuidgid nightmail node /opt/nightmail/dist/server.js

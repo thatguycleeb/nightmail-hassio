@@ -1,0 +1,217 @@
+# shellcheck shell=bash disable=SC2034
+# Shared helpers for the Nightmail app's init and service scripts (sourced, not run).
+# Options come straight from /data/options.json (no Supervisor API), so the
+# container can be tested with a hand-written options file.
+
+NM_OPTIONS=${NM_OPTIONS:-/data/options.json}
+NM_SECRETS=/data/secrets
+NM_GARAGE_DIR=/data/garage
+NM_GARAGE_CONF=/data/garage/garage.toml
+NM_PG_DATA=/data/postgres
+NM_RUN=/run/nightmail
+NM_READY=/run/nightmail/ready
+NM_DEFAULT_PUBLIC_URL=http://127.0.0.1:8787
+
+nm_log()  { printf '[nightmail] %s\n' "$*"; }
+nm_warn() { printf '[nightmail] WARNING: %s\n' "$*"; }
+nm_err()  { printf '[nightmail] ERROR: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+
+# nm_opt <key>: scalar option as a trimmed string ("" when unset or null).
+nm_opt() {
+    local json='{}'
+    [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
+    jq -r --arg k "$1" '
+        (.[$k] // "") | if type == "string" then gsub("^\\s+|\\s+$"; "") else tostring end
+    ' <<<"$json"
+}
+
+# nm_opt_list <key>: list option, items trimmed, empties dropped, comma-joined.
+nm_opt_list() {
+    local json='{}'
+    [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
+    jq -r --arg k "$1" '
+        (.[$k] // []) | map(select(type == "string") | gsub("^\\s+|\\s+$"; ""))
+        | map(select(length > 0)) | join(",")
+    ' <<<"$json"
+}
+
+# nm_opt_bool <key>: prints "true" or "false".
+nm_opt_bool() {
+    local json='{}'
+    [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
+    jq -r --arg k "$1" '(.[$k] == true) | tostring' <<<"$json"
+}
+
+# ---------------------------------------------------------------------------
+# Secrets: generated once, never regenerated, never logged.
+# ---------------------------------------------------------------------------
+
+nm_rand_hex() { # <bytes>
+    head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+# nm_ensure_secret <name> <bytes> [prefix]
+nm_ensure_secret() {
+    local file="$NM_SECRETS/$1" tmp
+    [[ -s $file ]] && return 0
+    tmp=$(umask 077 && mktemp "$NM_SECRETS/.new.XXXXXX")
+    printf '%s%s' "${3-}" "$(nm_rand_hex "$2")" >"$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$file"
+}
+
+nm_ensure_all_secrets() {
+    nm_ensure_secret root_secret 32
+    nm_ensure_secret pg_password 24
+    nm_ensure_secret garage_rpc_secret 32
+    nm_ensure_secret garage_admin_token 24
+    nm_ensure_secret s3_key_id 12 GK # Garage requires GK + 24 hex
+    nm_ensure_secret s3_secret 32
+}
+
+nm_secret() { cat "$NM_SECRETS/$1"; }
+
+# ---------------------------------------------------------------------------
+# public_url: origin only; https, or http on localhost / 127.0.0.1.
+# Sets NM_PUBLIC_URL, and NM_PUBLIC_URL_FALLBACK=1 when it was empty.
+# Returns 1 with NM_PUBLIC_URL_ERROR set when invalid. Prints nothing.
+# ---------------------------------------------------------------------------
+nm_resolve_public_url() {
+    local url re_https re_local
+    re_https='^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
+    re_local='^http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$'
+    NM_PUBLIC_URL_FALLBACK=0
+    NM_PUBLIC_URL_ERROR=
+    url=$(nm_opt public_url)
+    if [[ -z $url ]]; then
+        NM_PUBLIC_URL_FALLBACK=1
+        NM_PUBLIC_URL=$NM_DEFAULT_PUBLIC_URL
+        return 0
+    fi
+    url=${url%/}
+    if [[ $url =~ $re_https || $url =~ $re_local ]]; then
+        NM_PUBLIC_URL=$url
+        return 0
+    fi
+    NM_PUBLIC_URL_ERROR="public_url '$url' is invalid. It must be an origin only (no path, query, fragment or credentials) and either https://host[:port], or http://localhost[:port] / http://127.0.0.1[:port]. Put an HTTPS reverse proxy in front of port 8787 and use its https:// origin."
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Environment for the Nightmail processes (api, worker, migrate).
+# Exports only non-empty values: upstream takes the first DEFINED name even
+# when it is empty, and S3_REGION / DEFAULT_SES_REGION must never be empty.
+# ---------------------------------------------------------------------------
+
+nm_export_if() { # <name> <value>
+    if [[ -n ${2-} ]]; then export "$1=$2"; fi
+    return 0
+}
+
+nm_export_app_env() {
+    local live client_id client_key pw root s3_id s3_key
+    nm_resolve_public_url || { nm_err "$NM_PUBLIC_URL_ERROR"; return 1; }
+    pw=$(nm_secret pg_password)
+
+    root=$(nm_secret root_secret)
+    s3_id=$(nm_secret s3_key_id)
+    s3_key=$(nm_secret s3_secret)
+
+    export NODE_ENV=production PORT=8787 HOST=0.0.0.0 HOME=/nonexistent
+    export NIGHTMAIL_ROOT_SECRET="$root"
+    export DATABASE_URL="postgres://nightmail:${pw}@127.0.0.1:5432/nightmail"
+    export PUBLIC_URL="$NM_PUBLIC_URL"
+    export S3_BUCKET=nightmail S3_REGION=us-east-1 S3_ENDPOINT=http://127.0.0.1:3900
+    export S3_ACCESS_KEY_ID="$s3_id" S3_SECRET_ACCESS_KEY="$s3_key"
+    export AWS_EC2_METADATA_DISABLED=true
+
+    nm_export_if ACCOUNT_ISSUER "$(nm_opt account_issuer)"
+    nm_export_if ACCOUNT_REQUIRED_ACR "$(nm_opt account_required_acr)"
+    nm_export_if AUTH_ALLOWED_SUBJECTS "$(nm_opt_list allowed_subjects)"
+    nm_export_if DEFAULT_SES_REGION "$(nm_opt default_ses_region)"
+
+    # Sign-in client: both values or neither.
+    client_id=$(nm_opt account_client_id)
+    client_key=$(nm_opt account_client_private_key)
+    if [[ -n $client_id && -n $client_key ]]; then
+        export ACCOUNT_CLIENT_ID="$client_id" ACCOUNT_CLIENT_PRIVATE_KEY="$client_key"
+    fi
+
+    # AWS credentials only reach the process when live SES is switched on, so
+    # simulated mode can never send even if keys were typed into the options.
+    live=$(nm_opt_bool enable_live_ses)
+    export ENABLE_LIVE_SES="$live"
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    if [[ $live == true ]]; then
+        nm_export_if AWS_ACCESS_KEY_ID "$(nm_opt aws_access_key_id)"
+        nm_export_if AWS_SECRET_ACCESS_KEY "$(nm_opt aws_secret_access_key)"
+    fi
+}
+
+# nm_wait_for <label> <timeout-seconds> <command...>
+nm_wait_for() {
+    local label=$1 limit=$2 waited=0
+    shift 2
+    until "$@" >/dev/null 2>&1; do
+        if (( waited >= limit )); then
+            nm_err "timed out after ${limit}s waiting for $label"
+            return 1
+        fi
+        if (( waited % 10 == 0 )); then nm_log "waiting for $label (${waited}s)"; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    nm_log "$label is ready"
+}
+
+# ---------------------------------------------------------------------------
+# Ordered shutdown. s6 stops every legacy service at the same moment, which
+# would take Postgres and Garage away while the runner is still draining.
+# These daemons therefore run as a child of the service script, and on the
+# stop signal wait (bounded) until the API and worker have exited first.
+# ---------------------------------------------------------------------------
+
+NM_APP_STOP_WAIT=25 # seconds; must stay below S6_SERVICES_GRACETIME
+
+# Services record their pid (the script execs node, so the pid is unchanged).
+nm_record_pid() { printf '%s' "$$" >"$NM_RUN/$1.pid"; }
+
+nm_apps_running() {
+    local name pid
+    for name in api worker; do
+        pid=$(cat "$NM_RUN/$name.pid" 2>/dev/null || true)
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
+nm_stop_daemon() { # <received signal name>
+    local ticks=$((NM_APP_STOP_WAIT * 5))
+    NM_STOPPING=1
+    nm_log "stop requested (SIG$1): waiting for the API and worker to exit first"
+    while (( ticks > 0 )) && nm_apps_running; do
+        sleep 0.2
+        ticks=$((ticks - 1))
+    done
+    kill -s "$NM_DAEMON_SIGNAL" "$NM_DAEMON_PID" 2>/dev/null || true
+}
+
+# nm_run_daemon <stop-signal> <command...>: never returns; exits with the daemon's status.
+nm_run_daemon() {
+    local rc=0
+    NM_DAEMON_SIGNAL=$1
+    NM_STOPPING=0
+    shift
+    "$@" &
+    NM_DAEMON_PID=$!
+    trap 'nm_stop_daemon TERM' TERM
+    trap 'nm_stop_daemon INT' INT
+    wait "$NM_DAEMON_PID" || rc=$?
+    # A trapped signal interrupts the first wait; collect the daemon's real status.
+    if (( NM_STOPPING )); then wait "$NM_DAEMON_PID" || rc=$?; fi
+    exit "$rc"
+}

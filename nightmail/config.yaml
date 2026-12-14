@@ -17,3 +17,26 @@ backup: cold
 # Postgres needs time to checkpoint on stop.
 timeout: 60
 watchdog: "http://[HOST]:[PORT:8787]/health/ready"
+options:
+  public_url: ""
+  account_issuer: "https://account.anoma.ly"
+  account_client_id: ""
+  account_client_private_key: ""
+  account_required_acr: ""
+  allowed_subjects: []
+  enable_live_ses: false
+  default_ses_region: "us-east-1"
+  aws_access_key_id: ""
+  aws_secret_access_key: ""
+schema:
+  public_url: "str?"
+  account_issuer: "url"
+  account_client_id: "str?"
+  account_client_private_key: "password?"
+  account_required_acr: "str?"
+  allowed_subjects:
+    - "str"
+  enable_live_ses: "bool"
+  default_ses_region: "str"
+  aws_access_key_id: "password?"
+  aws_secret_access_key: "password?"

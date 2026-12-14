@@ -1,0 +1,134 @@
+#!/usr/bin/with-contenv bash
+# Runs before any service. Prepares /data, secrets, config and the Postgres
+# cluster. Needs no running service. Idempotent: a second run changes nothing.
+set -euo pipefail
+# shellcheck source=../../usr/lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+die() { nm_err "$*"; exit 1; }
+
+# write_if_changed <path> <mode> <owner:group>; content on stdin.
+write_if_changed() {
+    local path=$1 mode=$2 owner=$3 tmp
+    tmp=$(umask 077 && mktemp "$path.new.XXXXXX")
+    cat >"$tmp"
+    if [[ -f $path ]] && cmp -s "$tmp" "$path"; then
+        rm -f "$tmp"
+    else
+        mv "$tmp" "$path"
+    fi
+    chmod "$mode" "$path"
+    chown "$owner" "$path"
+}
+
+# chown_tree <user> <group> <dir>: touches only entries that are wrong, so an
+# unchanged tree is not rewritten (uids are not stable across image changes).
+chown_tree() {
+    find "$3" \( ! -user "$1" -o ! -group "$2" \) -exec chown -h "$1:$2" {} +
+}
+
+check_options() {
+    if [[ -e $NM_OPTIONS ]] && ! jq -e 'type == "object"' "$NM_OPTIONS" >/dev/null 2>&1; then
+        die "$NM_OPTIONS is not a valid JSON object"
+    fi
+}
+
+make_dirs() {
+    install -d -m 0700 -o root -g root "$NM_SECRETS"
+    install -d -m 0755 /data/garage
+    install -d -m 0700 "$NM_PG_DATA" "$NM_GARAGE_DIR/meta" "$NM_GARAGE_DIR/data"
+    install -d -o postgres -g postgres -m 0775 /run/postgresql
+    rm -rf "$NM_RUN"
+    install -d -m 0755 "$NM_RUN"
+}
+
+check_public_url() {
+    nm_resolve_public_url || die "$NM_PUBLIC_URL_ERROR"
+    if (( NM_PUBLIC_URL_FALLBACK )); then
+        nm_warn "public_url is not set; set it to the https origin you serve Nightmail on. Using $NM_PUBLIC_URL (sign-in only works from this container)."
+    else
+        nm_log "public_url: $NM_PUBLIC_URL"
+    fi
+    if [[ $(nm_opt_bool enable_live_ses) == true ]]; then
+        nm_warn "enable_live_ses is ON: Nightmail will send REAL email through Amazon SES with the configured AWS credentials."
+    fi
+}
+
+write_garage_config() {
+    local rpc admin
+    rpc=$(nm_secret garage_rpc_secret)
+    admin=$(nm_secret garage_admin_token)
+    write_if_changed "$NM_GARAGE_CONF" 0640 root:garage <<TOML
+metadata_dir = "$NM_GARAGE_DIR/meta"
+data_dir = "$NM_GARAGE_DIR/data"
+db_engine = "lmdb"
+replication_factor = 1
+
+rpc_bind_addr = "127.0.0.1:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "$rpc"
+
+[s3_api]
+s3_region = "us-east-1"
+api_bind_addr = "127.0.0.1:3900"
+
+[admin]
+api_bind_addr = "127.0.0.1:3903"
+admin_token = "$admin"
+TOML
+}
+
+check_pg_version() {
+    local want have
+    [[ -f $NM_PG_DATA/PG_VERSION ]] || return 0
+    want=$(postgres --version | sed -E 's/.* ([0-9]+)(\.[0-9]+)*$/\1/')
+    have=$(<"$NM_PG_DATA/PG_VERSION")
+    [[ $have == "$want" ]] ||
+        die "$NM_PG_DATA holds a PostgreSQL $have cluster but this app ships PostgreSQL $want. Refusing to start; the data was not touched. Restore a backup taken with a matching app version or migrate the data (pg_upgrade / dump and restore) first."
+}
+
+init_postgres() {
+    [[ -f $NM_PG_DATA/PG_VERSION ]] && return 0
+    nm_log "initialising a new PostgreSQL cluster in $NM_PG_DATA"
+    chown postgres:postgres "$NM_PG_DATA"
+    s6-setuidgid postgres initdb -D "$NM_PG_DATA" -U postgres -E UTF8 --locale=C.UTF-8 \
+        --auth-host=scram-sha-256 --auth-local=peer >/dev/null
+}
+
+# Only the postgres OS user (peer, unix socket) and the app role (TCP, loopback).
+write_pg_hba() {
+    write_if_changed "$NM_PG_DATA/pg_hba.conf" 0600 postgres:postgres <<'HBA'
+local   all         postgres                    peer
+host    nightmail   nightmail   127.0.0.1/32    scram-sha-256
+HBA
+}
+
+fix_ownership() {
+    chown postgres:postgres "$NM_PG_DATA"
+    chmod 0700 "$NM_PG_DATA"
+    chown root:garage "$NM_GARAGE_DIR"
+    chmod 0750 "$NM_GARAGE_DIR"
+    chown garage:garage "$NM_GARAGE_DIR/meta" "$NM_GARAGE_DIR/data"
+    chown_tree postgres postgres "$NM_PG_DATA"
+    chown_tree garage garage "$NM_GARAGE_DIR/meta"
+    chown_tree garage garage "$NM_GARAGE_DIR/data"
+    chown root:root "$NM_SECRETS"
+    chmod 0700 "$NM_SECRETS"
+    chown_tree root root "$NM_SECRETS"
+    find "$NM_SECRETS" -type f ! -perm 0600 -exec chmod 0600 {} +
+}
+
+main() {
+    check_options
+    make_dirs
+    nm_ensure_all_secrets
+    check_public_url
+    write_garage_config
+    check_pg_version
+    init_postgres
+    write_pg_hba
+    fix_ownership
+    nm_log "init complete"
+}
+
+main
