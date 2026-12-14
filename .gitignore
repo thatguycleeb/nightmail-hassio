@@ -1,0 +1,9 @@
+.env*
+*.log
+*.swp
+.DS_Store
+# scratch / build output
+tmp/
+build/
+dist/
+node_modules/

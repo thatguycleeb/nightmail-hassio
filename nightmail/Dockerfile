@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1
+
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
+# Pinned upstream commit (anomalyco/nightmail, `production` branch). Bump deliberately.
+ARG NIGHTMAIL_REF=22c84481eca6351ff7ad7ae56e3fcac5a8528683
+
+# ---------------------------------------------------------------------------
+# Upstream source, fetched by BuildKit (no git binary in any image).
+# ---------------------------------------------------------------------------
+FROM scratch AS src
+ARG NIGHTMAIL_REF
+ADD https://github.com/anomalyco/nightmail.git#${NIGHTMAIL_REF} /
+
+# ---------------------------------------------------------------------------
+# Build stages, mirroring upstream's api/Dockerfile (there the build context
+# was the repo root; here every path comes from the `src` stage).
+# Builder image pinned by digest exactly as upstream does.
+# ---------------------------------------------------------------------------
+FROM oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0 AS bun
+
+FROM bun AS api-source
+WORKDIR /src/api
+COPY --from=src /api/package.json /api/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY --from=src /api/src ./src
+COPY --from=src /api/generated ./generated
+
+FROM api-source AS dashboard
+# The dashboard's vite config reads NIGHTMAIL_BUILD_SHA, so no .git is needed.
+ARG NIGHTMAIL_REF
+ARG NIGHTMAIL_BUILD_SHA=${NIGHTMAIL_REF}
+ENV NIGHTMAIL_BUILD_SHA=${NIGHTMAIL_BUILD_SHA}
+WORKDIR /src/app
+COPY --from=src /app/package.json /app/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY --from=src /app/ ./
+COPY --from=src /api/openapi.json /src/api/openapi.json
+COPY --from=src /docs/ /src/docs/
+RUN bun run build
+
+FROM api-source AS build
+COPY --from=src /api/tsconfig*.json /api/worker-configuration.d.ts ./
+RUN bun run build
+
+FROM bun AS production-deps
+WORKDIR /app
+COPY --from=src /api/package.json /api/bun.lock ./
+RUN bun install --frozen-lockfile --production
+
+# ---------------------------------------------------------------------------
+# Final image: Home Assistant base (s6-overlay /init stays the entrypoint).
+# ---------------------------------------------------------------------------
+FROM ${BUILD_FROM}
+
+# postgresql17-contrib is required: migration 065 runs CREATE EXTENSION pg_trgm.
+RUN apk add --no-cache nodejs postgresql17 postgresql17-contrib garage jq \
+    && addgroup -S nightmail \
+    && adduser -S -D -H -h /nonexistent -s /sbin/nologin -G nightmail nightmail
+
+# Layout is import.meta.url-relative, so it must be exactly this. Readable by
+# `nightmail`, not writable (root-owned). No USER is set: s6 needs root, and
+# the runtime scripts drop privileges per service.
+COPY --from=build           --chmod=u=rwX,go=rX /src/api/dist       /opt/nightmail/dist
+COPY --from=dashboard       --chmod=u=rwX,go=rX /src/app/dist       /opt/nightmail/public
+COPY --from=src             --chmod=u=rwX,go=rX /api/migrations     /opt/nightmail/migrations
+COPY --from=build           --chmod=u=rwX,go=rX /src/api/generated  /opt/nightmail/generated
+COPY --from=src             --chmod=u=rwX,go=rX /api/package.json   /opt/nightmail/package.json
+COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightmail/node_modules
+
+WORKDIR /opt/nightmail
+ENV NODE_ENV=production
+
+# Phase 2 fills rootfs (s6 services, init scripts).
+COPY rootfs /
+
+EXPOSE 8787
+
+ARG NIGHTMAIL_REF
+LABEL \
+    org.opencontainers.image.title="Home Assistant App: Nightmail" \
+    org.opencontainers.image.description="Nightmail (self-hosted Amazon SES email platform) with built-in PostgreSQL and Garage S3 storage." \
+    org.opencontainers.image.source="https://github.com/thatguycleeb/nightmail-hassio" \
+    org.opencontainers.image.licenses="MIT" \
+    io.nightmail-hassio.upstream.source="https://github.com/anomalyco/nightmail" \
+    io.nightmail-hassio.upstream.revision="${NIGHTMAIL_REF}"

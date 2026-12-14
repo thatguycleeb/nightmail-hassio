@@ -1,0 +1,2 @@
+# Phase 2 fills rootfs/; the placeholder must not land in the image root.
+rootfs/.gitkeep

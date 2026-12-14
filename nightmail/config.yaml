@@ -1,0 +1,19 @@
+# https://developers.home-assistant.io/docs/apps/configuration
+name: Nightmail
+version: "0.1.0"
+slug: nightmail
+description: Self-hosted Amazon SES email platform with built-in PostgreSQL and S3 storage
+url: "https://github.com/thatguycleeb/nightmail-hassio"
+arch:
+  - amd64
+  - aarch64
+init: false
+boot: auto
+ports:
+  "8787/tcp": 8787
+ports_description:
+  "8787/tcp": "Nightmail dashboard and API (put an HTTPS reverse proxy in front)"
+backup: cold
+# Postgres needs time to checkpoint on stop.
+timeout: 60
+watchdog: "http://[HOST]:[PORT:8787]/health/ready"
