@@ -11,5 +11,6 @@ fi
 
 # Garage logs every S3 request at info level, including the access key id.
 # Quieting that module keeps the key id out of the container log (and the noise down).
+export NO_COLOR=1
 export RUST_LOG="netapp=info,garage=info,garage_api_common=warn"
 nm_run_daemon TERM s6-setuidgid garage garage -c /data/garage/garage.toml server

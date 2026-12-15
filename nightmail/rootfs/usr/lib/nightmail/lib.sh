@@ -8,6 +8,7 @@ NM_SECRETS=/data/secrets
 NM_GARAGE_DIR=/data/garage
 NM_GARAGE_CONF=/data/garage/garage.toml
 NM_PG_DATA=/data/postgres
+NM_PG_SCRATCH=/data/postgres.initdb
 NM_RUN=/run/nightmail
 NM_READY=/run/nightmail/ready
 NM_DEFAULT_PUBLIC_URL=http://127.0.0.1:8787
@@ -39,6 +40,26 @@ nm_opt_list() {
     ' <<<"$json"
 }
 
+# nm_check_allowed_subjects: every item must be a non-empty string without a
+# comma, because upstream splits AUTH_ALLOWED_SUBJECTS on commas. Returns 1 with
+# NM_SUBJECTS_ERROR set (naming the item, never its value).
+nm_check_allowed_subjects() {
+    local json='{}'
+    [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
+    NM_SUBJECTS_ERROR=$(jq -r '
+        (.allowed_subjects // []) as $a
+        | if ($a | type) != "array" then "allowed_subjects must be a list"
+          else [$a | to_entries[] | .key as $i | .value as $v
+            | if ($v | type) != "string" then "item \($i + 1) is not a string"
+              elif ($v | gsub("^\\s+|\\s+$"; "") | length) == 0 then "item \($i + 1) is empty"
+              elif ($v | contains(",")) then "item \($i + 1) contains a comma"
+              else empty end] | first // empty
+          end' <<<"$json")
+    if [[ -z $NM_SUBJECTS_ERROR ]]; then return 0; fi
+    NM_SUBJECTS_ERROR="allowed_subjects $NM_SUBJECTS_ERROR. Subjects are joined with commas upstream, so list each subject as its own non-empty item without a comma."
+    return 1
+}
+
 # nm_opt_bool <key>: prints "true" or "false".
 nm_opt_bool() {
     local json='{}'
@@ -61,7 +82,9 @@ nm_ensure_secret() {
     tmp=$(umask 077 && mktemp "$NM_SECRETS/.new.XXXXXX")
     printf '%s%s' "${3-}" "$(nm_rand_hex "$2")" >"$tmp"
     chmod 0600 "$tmp"
+    sync # reach the disk before the rename, so power loss cannot leave an empty secret
     mv "$tmp" "$file"
+    sync
 }
 
 nm_ensure_all_secrets() {
@@ -94,6 +117,10 @@ nm_resolve_public_url() {
     fi
     url=${url%/}
     if [[ $url =~ $re_https || $url =~ $re_local ]]; then
+        if [[ $url =~ :([0-9]+)$ ]] && (( 10#${BASH_REMATCH[1]} < 1 || 10#${BASH_REMATCH[1]} > 65535 )); then
+            NM_PUBLIC_URL_ERROR="public_url '$url' has an invalid port (must be 1-65535)."
+            return 1
+        fi
         NM_PUBLIC_URL=$url
         return 0
     fi
@@ -192,7 +219,10 @@ nm_apps_running() {
 nm_stop_daemon() { # <received signal name>
     local ticks=$((NM_APP_STOP_WAIT * 5))
     NM_STOPPING=1
-    nm_log "stop requested (SIG$1): waiting for the API and worker to exit first"
+    NM_STOP_REQUEST=$1
+    # Signal before the daemon exists: nm_run_daemon notices NM_STOPPING.
+    if [[ -z $NM_DAEMON_PID ]]; then return 0; fi
+    nm_log "stop requested (SIG$1): waiting for the API and worker to exit first, then sending SIG$NM_DAEMON_SIGNAL"
     while (( ticks > 0 )) && nm_apps_running; do
         sleep 0.2
         ticks=$((ticks - 1))
@@ -200,18 +230,25 @@ nm_stop_daemon() { # <received signal name>
     kill -s "$NM_DAEMON_SIGNAL" "$NM_DAEMON_PID" 2>/dev/null || true
 }
 
-# nm_run_daemon <stop-signal> <command...>: never returns; exits with the daemon's status.
+# nm_run_daemon <signal-to-forward> <command...>: never returns; exits with the
+# daemon's status. s6 sends TERM to the service script; the daemon is sent
+# <signal-to-forward> once the API and worker are gone.
 nm_run_daemon() {
     local rc=0
     NM_DAEMON_SIGNAL=$1
+    NM_DAEMON_PID=
     NM_STOPPING=0
+    NM_STOP_REQUEST=
     shift
-    "$@" &
-    NM_DAEMON_PID=$!
     trap 'nm_stop_daemon TERM' TERM
     trap 'nm_stop_daemon INT' INT
+    if (( NM_STOPPING )); then exit 0; fi
+    "$@" &
+    NM_DAEMON_PID=$!
+    # A stop that arrived while the daemon was starting.
+    if (( NM_STOPPING )); then nm_stop_daemon "$NM_STOP_REQUEST"; fi
     wait "$NM_DAEMON_PID" || rc=$?
-    # A trapped signal interrupts the first wait; collect the daemon's real status.
-    if (( NM_STOPPING )); then wait "$NM_DAEMON_PID" || rc=$?; fi
+    # A trapped signal interrupts the first wait; the daemon is still ours to reap.
+    if kill -0 "$NM_DAEMON_PID" 2>/dev/null; then wait "$NM_DAEMON_PID" || rc=$?; fi
     exit "$rc"
 }

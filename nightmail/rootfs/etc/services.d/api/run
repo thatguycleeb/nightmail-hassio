@@ -28,12 +28,15 @@ psql_admin() {
 bootstrap_postgres() {
     local pw
     pw=$(nm_secret pg_password)
+    # The password is hex we generated; checking that makes it safe inside a SQL
+    # literal. It reaches psql on stdin, so it is never in any process's argv.
+    [[ $pw =~ ^[0-9a-f]+$ ]] || { nm_err "api: pg_password is not a hex string"; return 1; }
     # Statements carry the password, so keep them out of the server log on error.
-    psql_admin -v pw="$pw" <<'SQL'
+    psql_admin <<SQL
 SET log_min_error_statement = 'panic';
 SELECT 'CREATE ROLE nightmail LOGIN'
  WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'nightmail') \gexec
-ALTER ROLE nightmail WITH LOGIN PASSWORD :'pw';
+ALTER ROLE nightmail WITH LOGIN PASSWORD '$pw';
 SELECT 'CREATE DATABASE nightmail OWNER nightmail'
  WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'nightmail') \gexec
 SQL
@@ -64,6 +67,19 @@ bootstrap_garage_layout() {
     fi
 }
 
+# `garage key import` only takes the secret as an argument, which would show up
+# in /proc/<pid>/cmdline. The admin API (loopback only) takes it in a request body
+# instead, and curl reads its whole config, token and body included, from stdin.
+import_s3_key() { # <key id>
+    local id=$1 secret token cfg
+    secret=$(nm_secret s3_secret)
+    token=$(nm_secret garage_admin_token)
+    [[ $id =~ ^GK[0-9a-f]{24}$ && $secret =~ ^[0-9a-f]{64}$ && $token =~ ^[0-9a-f]+$ ]] ||
+        { nm_err "api: stored S3 credentials have an unexpected format"; return 1; }
+    cfg=$(printf 'url = "http://127.0.0.1:3903/v2/ImportKey"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\ndata = "{\\"accessKeyId\\":\\"%s\\",\\"secretAccessKey\\":\\"%s\\",\\"name\\":\\"nightmail-app\\"}"\n' "$token" "$id" "$secret")
+    curl -fsS --max-time 15 -o /dev/null -K - <<<"$cfg"
+}
+
 bootstrap_garage_bucket() {
     local buckets info id
     id=$(nm_secret s3_key_id)
@@ -74,7 +90,7 @@ bootstrap_garage_bucket() {
     fi
     if ! garage_cli key info "$id" >/dev/null 2>&1; then
         nm_log "api: importing the S3 access key"
-        garage_cli key import --yes -n nightmail-app "$id" "$(nm_secret s3_secret)" >/dev/null
+        import_s3_key "$id"
     fi
     info=$(garage_cli bucket info "$BUCKET")
     if ! awk -v id="$id" 'index($0, id) && /RWO/ {found = 1} END {exit !found}' <<<"$info"; then

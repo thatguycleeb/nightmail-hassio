@@ -4,8 +4,9 @@ set -euo pipefail
 source /usr/lib/nightmail/lib.sh
 
 # Loopback only. max_connections=100 covers the API and worker pools (~20 each).
-# SIGINT = fast shutdown (the service's down-signal file); nm_run_daemon holds it
-# back until the API and worker are gone.
+# s6 sends TERM to this script. nm_run_daemon waits for the API and worker to
+# exit, then sends Postgres SIGINT (fast shutdown; TERM would be the "smart" one
+# that waits for clients).
 nm_run_daemon INT s6-setuidgid postgres postgres -D /data/postgres \
     -c listen_addresses=127.0.0.1 \
     -c port=5432 \

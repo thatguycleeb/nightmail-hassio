@@ -36,14 +36,27 @@ check_options() {
 make_dirs() {
     install -d -m 0700 -o root -g root "$NM_SECRETS"
     install -d -m 0755 /data/garage
-    install -d -m 0700 "$NM_PG_DATA" "$NM_GARAGE_DIR/meta" "$NM_GARAGE_DIR/data"
+    install -d -m 0700 "$NM_GARAGE_DIR/meta" "$NM_GARAGE_DIR/data"
     install -d -o postgres -g postgres -m 0775 /run/postgresql
     rm -rf "$NM_RUN"
     install -d -m 0755 "$NM_RUN"
 }
 
-check_public_url() {
+# The root secret signs links and encrypts stored webhook secrets. If a database
+# already exists, a missing or empty one means /data/secrets was lost: never
+# invent a new one over existing data.
+check_root_secret() {
+    [[ -f $NM_PG_DATA/PG_VERSION ]] || return 0
+    [[ -s $NM_SECRETS/root_secret ]] && return 0
+    die "$NM_SECRETS/root_secret is missing or empty, but a database already exists in $NM_PG_DATA. Restore $NM_SECRETS/root_secret from your backup (Home Assistant backups include /data). A newly generated secret would invalidate stored webhook secrets, sessions and signed links, so none was created. The data was not touched."
+}
+
+check_options_values() {
     nm_resolve_public_url || die "$NM_PUBLIC_URL_ERROR"
+    nm_check_allowed_subjects || die "$NM_SUBJECTS_ERROR"
+}
+
+check_public_url() {
     if (( NM_PUBLIC_URL_FALLBACK )); then
         nm_warn "public_url is not set; set it to the https origin you serve Nightmail on. Using $NM_PUBLIC_URL (sign-in only works from this container)."
     else
@@ -87,20 +100,33 @@ check_pg_version() {
         die "$NM_PG_DATA holds a PostgreSQL $have cluster but this app ships PostgreSQL $want. Refusing to start; the data was not touched. Restore a backup taken with a matching app version or migrate the data (pg_upgrade / dump and restore) first."
 }
 
-init_postgres() {
-    [[ -f $NM_PG_DATA/PG_VERSION ]] && return 0
-    nm_log "initialising a new PostgreSQL cluster in $NM_PG_DATA"
-    chown postgres:postgres "$NM_PG_DATA"
-    s6-setuidgid postgres initdb -D "$NM_PG_DATA" -U postgres -E UTF8 --locale=C.UTF-8 \
-        --auth-host=scram-sha-256 --auth-local=peer >/dev/null
-}
-
 # Only the postgres OS user (peer, unix socket) and the app role (TCP, loopback).
-write_pg_hba() {
-    write_if_changed "$NM_PG_DATA/pg_hba.conf" 0600 postgres:postgres <<'HBA'
+# Rewritten on every start so an existing cluster heals to exactly these rules.
+write_pg_hba() { # <cluster dir>
+    write_if_changed "$1/pg_hba.conf" 0600 postgres:postgres <<'HBA'
 local   all         postgres                    peer
 host    nightmail   nightmail   127.0.0.1/32    scram-sha-256
 HBA
+}
+
+# The cluster is built (initdb + configuration) in a scratch directory and moved
+# into place with one rename, so an interrupted first start never leaves a
+# half-initialised cluster that looks complete.
+init_postgres() {
+    local scratch=$NM_PG_SCRATCH
+    [[ -f $NM_PG_DATA/PG_VERSION ]] && return 0
+    if [[ -d $NM_PG_DATA ]] && [[ -n $(ls -A "$NM_PG_DATA") ]]; then
+        die "$NM_PG_DATA is not empty but has no PG_VERSION, so it is not a PostgreSQL cluster this app can use. Refusing to touch it; move it away or restore a backup."
+    fi
+    nm_log "initialising a new PostgreSQL cluster in $NM_PG_DATA"
+    install -d -o postgres -g postgres -m 0700 "$scratch"
+    s6-setuidgid postgres initdb -D "$scratch" -U postgres -E UTF8 --locale=C.UTF-8 \
+        --auth-host=scram-sha-256 --auth-local=peer >/dev/null
+    write_pg_hba "$scratch"
+    sync
+    rmdir "$NM_PG_DATA" 2>/dev/null || true # an empty directory would make mv move into it
+    mv "$scratch" "$NM_PG_DATA"
+    sync
 }
 
 fix_ownership() {
@@ -120,13 +146,16 @@ fix_ownership() {
 
 main() {
     check_options
+    rm -rf "$NM_PG_SCRATCH" # leftover of an interrupted first start
     make_dirs
+    check_root_secret
     nm_ensure_all_secrets
+    check_options_values
     check_public_url
     write_garage_config
     check_pg_version
     init_postgres
-    write_pg_hba
+    write_pg_hba "$NM_PG_DATA"
     fix_ownership
     nm_log "init complete"
 }

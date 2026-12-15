@@ -4,6 +4,7 @@
 #   tests/smoke.sh [WORKDIR]          WORKDIR gets one subdirectory per container
 #   BUILD=1 tests/smoke.sh            build nightmail-hassio:phase2 first
 #   IMAGE=... KEEP=1 tests/smoke.sh   other image tag / keep containers + data
+#   NM_SMOKE_PORT_A / NM_SMOKE_PORT_B host ports (defaults 18787 / 18788)
 #
 # Fake values only. Live SES is never enabled except in one container that has
 # NO network (`--network none`) to check the env mapping and the warning.
@@ -24,7 +25,10 @@ else
     OWN_WORK=1
 fi
 WORK=$(cd "$WORK" && pwd)
-NAMES=(nm-phase2-a nm-phase2-b nm-phase2-c nm-phase2-e nm-phase2-probe)
+NAMES=(nm-phase2-a nm-phase2-b nm-phase2-c nm-phase2-e nm-phase2-f nm-phase2-probe)
+DIRS=(a b c e f)
+APORT=${NM_SMOKE_PORT_A:-18787}
+BPORT=${NM_SMOKE_PORT_B:-18788}
 PASSES=0
 FAILS=0
 EXPECTED_MIGRATIONS=453
@@ -47,7 +51,7 @@ cleanup() {
     local n
     for n in "${NAMES[@]}"; do docker rm -f "$n" >/dev/null 2>&1; done
     # Data is owned by container uids, so remove it from inside a container.
-    for n in a b c e; do
+    for n in "${DIRS[@]}"; do
         if [[ -d $WORK/$n ]]; then
             docker run --rm --entrypoint sh -v "$WORK/$n:/d" "$IMAGE" -c 'rm -rf /d/* /d/.[!.]*' >/dev/null 2>&1
             rmdir "$WORK/$n" 2>/dev/null
@@ -56,7 +60,6 @@ cleanup() {
     if (( OWN_WORK )); then rmdir "$WORK" 2>/dev/null; fi
     return 0
 }
-trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -121,6 +124,87 @@ run_in_app_env() { # <container> <script-in-container> [args] ; extra env via do
 
 has() { grep -q -- "$1" <<<"$2"; }
 
+ready_ok() { wait_ready "$@" >/dev/null; }
+
+# in_data <dir-name> <sh command>: run a command as root against a work volume mounted at /d.
+in_data() { docker run --rm --entrypoint sh -v "$WORK/$1:/d" "$IMAGE" -c "$2"; }
+
+# ready_inside <container> <seconds>: /health/ready via docker exec (no published port needed).
+ready_inside() {
+    local i
+    for ((i = 0; i < $2 * 2; i++)); do
+        [[ $(docker exec "$1" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready 2>/dev/null) == 200 ]] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# pg_hba probes: every one must be REFUSED by Postgres (exit != 0 and an auth/hba message).
+# "label|uid inside the container|command"; the secret never leaves the container.
+HBA_PROBES=(
+    "nightmail role, TCP, wrong password|0|PGPASSWORD=wrong psql -w -h 127.0.0.1 -U nightmail -d nightmail"
+    "postgres role, TCP, no password|0|psql -w -h 127.0.0.1 -U postgres -d postgres"
+    "postgres role, TCP, with a password|0|PGPASSWORD=wrong psql -h 127.0.0.1 -U postgres -d postgres"
+    "nightmail role, TCP, right password, database postgres|0|PGPASSWORD=\$(cat /data/secrets/pg_password) psql -h 127.0.0.1 -U nightmail -d postgres"
+    "nightmail role, TCP, right password, database template1|0|PGPASSWORD=\$(cat /data/secrets/pg_password) psql -h 127.0.0.1 -U nightmail -d template1"
+    "unix socket, OS user nightmail, role postgres|10001|psql -w -h /run/postgresql -U postgres -d postgres"
+    "unix socket, OS user nightmail, role nightmail|10001|psql -w -h /run/postgresql -U nightmail -d nightmail"
+    "unix socket, OS user garage, role postgres|100|psql -w -h /run/postgresql -U postgres -d postgres"
+    "unix socket, OS user garage, role nightmail|100|psql -w -h /run/postgresql -U nightmail -d nightmail"
+    "unix socket, OS user root, role postgres|0|psql -w -h /run/postgresql -U postgres -d postgres"
+)
+
+# hba_probe <container> <uid> <command>: 0 when Postgres refused the connection.
+hba_probe() {
+    local out
+    out=$(docker exec -u "$2" "$1" sh -c "PGCONNECT_TIMEOUT=5 $3 -Atc 'select 1' 2>&1") && return 1
+    grep -Eq 'authentication failed|no pg_hba.conf entry' <<<"$out"
+}
+
+# hba_unrefused <container>: labels of the probes that were NOT refused.
+hba_unrefused() {
+    local row label uid cmd
+    for row in "${HBA_PROBES[@]}"; do
+        IFS='|' read -r label uid cmd <<<"$row"
+        hba_probe "$1" "$uid" "$cmd" || printf '%s\n' "$label"
+    done
+}
+
+hba_reload() { docker exec "$1" s6-setuidgid postgres psql -h /run/postgresql -U postgres -Atc 'select pg_reload_conf()' >/dev/null && sleep 1; }
+
+# Sweeps every process's argv. Used for the SECRET values only (not the S3 access key ID, which is an
+# identifier: it is legitimately an argument of `garage key info` / `bucket allow` and shows in S3 logs).
+ARGV_SECRETS='pg_password s3_secret root_secret garage_rpc_secret garage_admin_token'
+# argv_poller <seconds>: script run inside a container. Builds the pattern file once all secrets exist,
+# runs a positive control (a secret placed in argv on purpose must be seen), then counts sweeps of
+# /proc/*/cmdline that contained a secret. Result "<control 0|1> <hit sweeps>" -> /dev/shm/argv.result.
+argv_poller() {
+    cat <<POLLER
+until [ -s /data/secrets/s3_secret ]; do :; done
+umask 077
+for f in $ARGV_SECRETS; do cat /data/secrets/\$f; echo; done >/dev/shm/pat
+sweep() { cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -q -F -f /dev/shm/pat; }
+sh -c 'sleep 2; :' _ "\$(cat /data/secrets/pg_password)" &
+sleep 0.2
+if sweep; then c=1; else c=0; fi
+wait
+end=\$((SECONDS + $1)); n=0
+while (( SECONDS < end )); do if sweep; then n=\$((n + 1)); fi; done
+echo "\$c \$n" >/dev/shm/argv.result
+rm -f /dev/shm/pat
+POLLER
+}
+
+# argv_result <container> <timeout>: waits for the poller and prints "<control> <hits>".
+argv_result() {
+    local i
+    for ((i = 0; i < $2 * 2; i++)); do
+        docker exec "$1" test -e /dev/shm/argv.result 2>/dev/null && { docker exec "$1" cat /dev/shm/argv.result; return 0; }
+        sleep 0.5
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 
 if [[ ${BUILD-} == 1 ]]; then
@@ -128,15 +212,28 @@ if [[ ${BUILD-} == 1 ]]; then
     docker buildx build --platform linux/amd64 --load -t "$IMAGE" "$ROOT/nightmail" >/dev/null 2>&1 || { fail "build"; exit 1; }
     pass "built $IMAGE"
 fi
-docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "image $IMAGE not found (BUILD=1 builds it)"; exit 2; }
+# Preflight. Nothing here may touch what it did not create, so the cleanup trap
+# is installed only after these checks pass.
+preflight_fail() { echo "$*"; if (( OWN_WORK )); then rmdir "$WORK" 2>/dev/null; fi; exit 2; }
+docker image inspect "$IMAGE" >/dev/null 2>&1 || preflight_fail "image $IMAGE not found (BUILD=1 builds it)"
 for n in "${NAMES[@]}"; do
-    if docker container inspect "$n" >/dev/null 2>&1; then echo "container $n already exists; remove it first"; exit 2; fi
+    if docker container inspect "$n" >/dev/null 2>&1; then preflight_fail "container $n already exists; remove it first"; fi
 done
+for n in "${DIRS[@]}"; do
+    if [[ -d $WORK/$n && -n $(ls -A "$WORK/$n") ]]; then
+        preflight_fail "$WORK/$n already exists and is not empty (a leftover KEEP=1 run?). A warm volume would turn the cold-start tests into restarts; remove it or pass another WORKDIR."
+    fi
+done
+for port in "$APORT:NM_SMOKE_PORT_A" "$BPORT:NM_SMOKE_PORT_B"; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port%%:*}") 2>/dev/null; then
+        preflight_fail "host port ${port%%:*} is already in use; set ${port##*:} to a free port"
+    fi
+done
+trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 section "1. cold start (empty /data)"
 A=nm-phase2-a
-APORT=18787
 write_options "$WORK/a" "$(default_options "http://127.0.0.1:$APORT")"
 START=$(now)
 run_container $A "$WORK/a" -p "127.0.0.1:$APORT:8787"
@@ -229,7 +326,8 @@ check "sign-in start HTTP status is 503" test "$(tail -1 <<<"$SIGNIN")" = 503
 # ---------------------------------------------------------------------------
 section "11. worker log health (last 50 lines)"
 TAIL=$(docker logs --tail 50 $A 2>&1)
-check "no *_FAILED in the last 50 log lines" test -z "$(grep '_FAILED' <<<"$TAIL")"
+# HYGIENE_SOURCE_FAILED is the expected hourly list fetch on a machine without internet.
+check "no *_FAILED in the last 50 log lines (HYGIENE_SOURCE_FAILED tolerated)" test -z "$(grep '_FAILED' <<<"$TAIL" | grep -v HYGIENE_SOURCE_FAILED)"
 check "runner is draining jobs" has 'JOB_DRAIN\|RUNNER_READY' "$(docker logs $A 2>&1)"
 
 # ---------------------------------------------------------------------------
@@ -251,6 +349,28 @@ check "under /data only secrets/, garage.toml, garage/meta (Garage stores its ow
 dx $A rm -f /dev/shm/pat
 
 # ---------------------------------------------------------------------------
+section "3b. pg_hba: only the two intended rules"
+check "pg_hba: app role + right password over TCP works" test "$(dx $A sh -c 'PGPASSWORD=$(cat /data/secrets/pg_password) psql -h 127.0.0.1 -U nightmail -d nightmail -Atc "select current_user"')" = nightmail
+check "pg_hba: postgres OS user over the unix socket works (peer)" test "$(dx $A "${PSQL[@]}" 'select current_user')" = postgres
+for row in "${HBA_PROBES[@]}"; do
+    IFS='|' read -r label uid cmd <<<"$row"
+    check "pg_hba refuses: $label" hba_probe $A "$uid" "$cmd"
+done
+check "pg_hba.conf holds exactly the two intended rules" test "$(dx $A sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
+
+# ---------------------------------------------------------------------------
+section "8b. secrets never appear in any process's argv (api restart; first start is in section 13)"
+dx -d $A bash -c "$(argv_poller 14)" _
+dx -d $A s6-svc -r /run/service/api
+read -r CONTROL HITS < <(argv_result $A 40)
+LOGS_RESTART=$(docker logs --tail 40 $A 2>&1)
+check "api restart ran the bootstrap again" has 'api: running database migrations' "$LOGS_RESTART"
+check "control: the poller sees a secret placed in argv on purpose" test "${CONTROL:-0}" = 1
+check "no secret value in any /proc/*/cmdline during the api restart (hit sweeps=${HITS:-?})" test "${HITS:-1}" = 0
+check "api is ready again" ready_ok $APORT 60
+dx $A rm -f /dev/shm/argv.result
+
+# ---------------------------------------------------------------------------
 section "6/7. persistence, graceful stop, restart"
 dx $A "${PSQL[@]}" 'create table smoke_marker(v text); insert into smoke_marker values ($$survives-restart$$)' >/dev/null
 DX_ENV=()
@@ -267,8 +387,6 @@ check "stop well under the 60s config timeout (${STOP_S}s)" awk -v s="$STOP_S" '
 check "stop exit code is 0 (or 143)" test "$EXIT_CODE" = 0 -o "$EXIT_CODE" = 143
 LOGS_AFTER_STOP=$(docker logs $A 2>&1)
 check "Postgres logged 'received fast shutdown request'" has 'received fast shutdown request' "$LOGS_AFTER_STOP"
-check "s6 honoured down-signal: the postgres service received SIGINT" has 'stop requested (SIGINT)' "$LOGS_AFTER_STOP"
-check "garage service (no down-signal file) received SIGTERM" has 'stop requested (SIGTERM)' "$LOGS_AFTER_STOP"
 check "API and worker went away before Postgres (no client was cut off)" test -z "$(grep -E 'terminating connection due to administrator command|POSTGRES_POOL_ERROR' <<<"$LOGS_AFTER_STOP")"
 check "Postgres logged a clean 'database system is shut down'" has 'database system is shut down' "$LOGS_AFTER_STOP"
 
@@ -305,7 +423,6 @@ section "9. option edge cases"
 
 # (a)(c)(d)(e)(f): empty public_url, client id without key, subjects, typed AWS keys with live SES off
 B=nm-phase2-b
-BPORT=18788
 write_options "$WORK/b" '{"public_url":"","account_issuer":"https://account.anoma.ly","account_client_id":"fake-client-id","account_client_private_key":"","account_required_acr":"","allowed_subjects":["a","b"],"enable_live_ses":false,"default_ses_region":"us-east-1","aws_access_key_id":"AKIAFAKEFAKEFAKE0000","aws_secret_access_key":"fakefakefakefakefakefakefakefakefakefake"}'
 run_container $B "$WORK/b" -p "127.0.0.1:$BPORT:8787"
 if BREADY=$(wait_ready $BPORT 120); then pass "(a) empty public_url: container starts and is healthy (${BREADY}s)"; else fail "(a) empty public_url: not healthy"; fi
@@ -325,6 +442,20 @@ check "(f) no empty variable at all in the API env (found: ${EMPTY:-none})" test
 check "S3_REGION and DEFAULT_SES_REGION are non-empty" test -n "$(env_value $B S3_REGION)$(env_value $B DEFAULT_SES_REGION)" -a -n "$(env_value $B S3_REGION)" -a -n "$(env_value $B DEFAULT_SES_REGION)"
 check "PUBLIC_URL fell back to http://127.0.0.1:8787" test "$(env_value $B PUBLIC_URL)" = http://127.0.0.1:8787
 info "API env names (b): $(tr '\n' ' ' <<<"$BNAMES")"
+# pg_hba self-test on a scratch container: the probes must notice a loosened pg_hba.conf,
+# and the next init must heal it back to the two intended rules.
+HBA=/data/postgres/pg_hba.conf
+for mutation in 'host all all 127.0.0.1/32 trust' 'local all all trust'; do
+    dx $B sh -c "echo '$mutation' >>$HBA"
+    hba_reload $B
+    MISSED=$(hba_unrefused $B)
+    info "pg_hba mutation '$mutation' let these probes connect: $(tr '\n' ';' <<<"$MISSED")"
+    check "pg_hba probes catch the mutation '$mutation'" test -n "$MISSED"
+    dx $B /etc/cont-init.d/10-nightmail-init.sh >/dev/null
+    hba_reload $B
+    check "init healed pg_hba.conf back to the two intended rules" test "$(dx $B sh -c "grep -cvE '^[[:space:]]*(#|\$)' $HBA")" = 2
+    check "all pg_hba probes refused again after the heal" test -z "$(hba_unrefused $B)"
+done
 docker rm -f $B >/dev/null
 
 # (b) invalid public_url
@@ -339,6 +470,25 @@ check "(b) clear error logged" has "ERROR: public_url 'http://192.168.1.5:8787' 
 check "(b) nothing else started (no Postgres log)" test -z "$(grep 'starting PostgreSQL' <<<"$CLOGS")"
 grep -F 'public_url' <<<"$CLOGS" | cut -c1-240 | sed 's/^/      /'
 docker rm -f $C >/dev/null
+
+# (g)(h)(i): values that would otherwise fail late or be silently misread must halt init.
+expect_init_halt() { # <label> <options json> <message regex>
+    local code logs
+    write_options "$WORK/c" "$2"
+    run_container $C "$WORK/c"
+    code=$(timeout 90 docker wait $C 2>/dev/null)
+    logs=$(docker logs $C 2>&1)
+    check "$1: container halts (exit ${code:-none})" test -n "$code" -a "${code:-0}" != 0
+    check "$1: clear error" has "$3" "$logs"
+    check "$1: nothing else started" test -z "$(grep 'starting PostgreSQL' <<<"$logs")"
+    docker rm -f $C >/dev/null
+    in_data c 'rm -rf /d/* /d/.[!.]*'
+}
+expect_init_halt "(g) public_url port 99999" "$(default_options https://a.example:99999)" 'invalid port'
+expect_init_halt "(g) public_url port 0" "$(default_options https://a.example:0)" 'invalid port'
+expect_init_halt "(h) allowed_subjects item with a comma" "$(default_options https://a.example | jq -c '.allowed_subjects=["ok","a,b"]')" 'item 2 contains a comma'
+expect_init_halt "(i) allowed_subjects empty item" "$(default_options https://a.example | jq -c '.allowed_subjects=["ok","   "]')" 'item 2 is empty'
+check "(g) port 65535 is still accepted" docker run --rm --entrypoint bash "$IMAGE" -c 'source /usr/lib/nightmail/lib.sh; echo "{\"public_url\":\"https://a.example:65535\"}" >/tmp/o.json; NM_OPTIONS=/tmp/o.json; nm_resolve_public_url'
 
 # live SES env mapping: no network, fake keys, fake client key (JSON string, verbatim)
 E=nm-phase2-e
@@ -375,9 +525,8 @@ OWNERS=$(dx $A sh -c 'stat -c "%U" /data/postgres /data/postgres/PG_VERSION /dat
 info "owners after simulated uid change + init: $OWNERS"
 check "init repaired ownership (postgres, garage, garage.toml root:garage)" test "$OWNERS" = "garage postgres root:garage"
 docker stop -t 60 $A >/dev/null
-in_data() { docker run --rm --entrypoint sh -v "$WORK/a:/d" "$IMAGE" -c "$1"; }
-in_data 'echo 16 >/d/postgres/PG_VERSION'
-CONF_SUM=$(in_data 'sha256sum /d/postgres/postgresql.conf')
+in_data a 'echo 16 >/d/postgres/PG_VERSION'
+CONF_SUM=$(in_data a 'sha256sum /d/postgres/postgresql.conf')
 C=nm-phase2-c
 run_container $C "$WORK/a"
 CCODE=$(timeout 60 docker wait $C 2>/dev/null)
@@ -386,8 +535,53 @@ info "Postgres-16 data dir: container exit code ${CCODE:-still running}"
 check "wrong Postgres major: container refuses to start" test -n "$CCODE" -a "${CCODE:-0}" != 0
 check "wrong Postgres major: clear error logged" has 'holds a PostgreSQL 16 cluster but this app ships PostgreSQL 17' "$CLOGS"
 check "wrong Postgres major: no Postgres was started" test -z "$(grep 'starting PostgreSQL' <<<"$CLOGS")"
-check "wrong Postgres major: data untouched (PG_VERSION still 16, postgresql.conf unchanged)" test "$(in_data 'cat /d/postgres/PG_VERSION; sha256sum /d/postgres/postgresql.conf')" = "16"$'\n'"$CONF_SUM"
+check "wrong Postgres major: data untouched (PG_VERSION still 16, postgresql.conf unchanged)" test "$(in_data a 'cat /d/postgres/PG_VERSION; sha256sum /d/postgres/postgresql.conf')" = "16"$'\n'"$CONF_SUM"
 docker rm -f $C >/dev/null
+
+# ---------------------------------------------------------------------------
+section "13. interrupted first start: leftover scratch cluster, empty /data/postgres"
+# Deterministic stand-in for a kill during initdb: a junk scratch cluster that already has a PG_VERSION
+# (initdb writes it early) and an empty pre-created /data/postgres.
+F=nm-phase2-f
+mkdir -p "$WORK/f/postgres" "$WORK/f/postgres.initdb"
+echo 17 >"$WORK/f/postgres.initdb/PG_VERSION"
+echo junk >"$WORK/f/postgres.initdb/leftover.txt"
+write_options "$WORK/f" "$(default_options http://127.0.0.1:8787)"
+run_container $F "$WORK/f"
+dx -d $F bash -c "$(argv_poller 25)" _
+check "app becomes ready from that state" ready_inside $F 120
+read -r CONTROL HITS < <(argv_result $F 60)
+check "first start: control sees a secret placed in argv on purpose" test "${CONTROL:-0}" = 1
+check "first start (initdb, role, key import, migrate): no secret value in any /proc/*/cmdline (hit sweeps=${HITS:-?})" test "${HITS:-1}" = 0
+dx $F rm -f /dev/shm/argv.result
+FLOGS=$(docker logs $F 2>&1)
+check "a new cluster was initialised" has 'initialising a new PostgreSQL cluster' "$FLOGS"
+check "the leftover scratch directory is gone and its junk did not reach the cluster" test -z "$(dx $F sh -c 'ls -d /data/postgres.initdb /data/postgres/leftover.txt 2>/dev/null')"
+check "migrations applied ($EXPECTED_MIGRATIONS)" test "$(dx $F "${PSQL[@]}" 'select count(*) from nightmail_migrations')" = "$EXPECTED_MIGRATIONS"
+check "fresh cluster pg_hba.conf holds exactly the two intended rules" test "$(dx $F sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
+check "fresh cluster: every pg_hba probe is refused" test -z "$(hba_unrefused $F)"
+
+# ---------------------------------------------------------------------------
+section "14. root secret is never regenerated over an existing database"
+SUM_OTHERS=$(dx $F sh -c 'cd /data/secrets && sha256sum pg_password s3_secret')
+docker stop -t 60 $F >/dev/null
+for variant in missing empty; do
+    if [[ $variant == missing ]]; then in_data f 'rm -f /d/secrets/root_secret'; else in_data f ': >/d/secrets/root_secret'; fi
+    LINES_BEFORE=$(docker logs $F 2>&1 | wc -l)
+    docker start $F >/dev/null
+    CODE=$(timeout 60 docker wait $F 2>/dev/null)
+    NEW=$(docker logs $F 2>&1 | tail -n +"$((LINES_BEFORE + 1))")
+    check "root_secret $variant: container exits non-zero (exit ${CODE:-none})" test -n "$CODE" -a "${CODE:-0}" != 0
+    check "root_secret $variant: clear error (restore from backup; why)" has 'missing or empty.*Restore .*root_secret from your backup.*invalidate stored webhook secrets' "$NEW"
+    check "root_secret $variant: Postgres was not started" test -z "$(grep 'starting PostgreSQL' <<<"$NEW")"
+    if [[ $variant == missing ]]; then
+        check "root_secret missing: the file was NOT recreated" in_data f 'test ! -e /d/secrets/root_secret'
+    else
+        check "root_secret empty: the file is still empty (not regenerated)" in_data f 'test -e /d/secrets/root_secret && test ! -s /d/secrets/root_secret'
+    fi
+    check "other secrets untouched" test "$(in_data f 'cd /d/secrets && sha256sum pg_password s3_secret')" = "$SUM_OTHERS"
+done
+docker rm -f $F >/dev/null
 
 # ---------------------------------------------------------------------------
 section "summary"
