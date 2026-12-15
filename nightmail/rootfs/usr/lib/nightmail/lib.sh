@@ -19,14 +19,15 @@ nm_log()  { printf '[nightmail] %s\n' "$*"; }
 nm_warn() { printf '[nightmail] WARNING: %s\n' "$*"; }
 nm_err()  { printf '[nightmail] ERROR: %s\n' "$*" >&2; }
 
-# nm_positive_int <NAME> <default>: NAME (from the environment) must be a whole number >= 1, else it
-# becomes the default, with a warning. A 0 or garbage would otherwise hot-loop a poller.
+# nm_positive_int <NAME> <default>: NAME (from the environment) must be a whole number from 1 to
+# 999999 (at most 6 digits, so 0000001 and 1000000 are both rejected), else it becomes the default,
+# with a warning. A 0 or garbage would otherwise hot-loop a poller.
 nm_positive_int() {
     local name=$1 value=${!1-}
     if [[ -z $value ]]; then printf -v "$name" '%s' "$2"; return 0; fi
     if [[ $value =~ ^[0-9]{1,6}$ ]] && (( 10#$value >= 1 )); then printf -v "$name" '%s' "$((10#$value))"; return 0; fi
     value=${value:0:30}
-    nm_warn "$name='${value//[^[:print:]]/?}' is not a whole number of 1 or more; using $2"
+    nm_warn "$name='${value//[^[:print:]]/?}' is not a whole number from 1 to 999999 (at most 6 digits); using $2"
     printf -v "$name" '%s' "$2"
 }
 
@@ -160,7 +161,7 @@ nm_oidc_file_problem() {
     if [[ ! -s $NM_OIDC_KEY ]]; then why='the file is empty'
     elif why=$(nm_oidc_key validate <"$NM_OIDC_KEY" 2>&1); then return 0
     fi
-    printf 'the stored sign-in key %s is not a valid P-256 private JWK (%s). Restore it from a backup of /data/secrets, or delete the file to generate a NEW key (you must then register the new public key with your issuer). The file was not touched.' "$NM_OIDC_KEY" "$why"
+    printf 'the stored sign-in key %s is not a valid P-256 private JWK (%s). To fix it from the Home Assistant UI: paste the previous key into the app option account_client_private_key (the option wins, and this file then only causes a warning), or restore a Home Assistant backup of this app. Deleting the file needs access to the app data folder (for example with the SSH add-on) and generates a NEW key, which you must then register with your issuer. The file was not touched.' "$NM_OIDC_KEY" "$why"
     return 1
 }
 
@@ -192,7 +193,7 @@ nm_print_registration() {
     nm_log "Issuer ............... $(nm_opt account_issuer)"
     nm_log "Client type .......... confidential"
     nm_log "Redirect URL ........ $NM_PUBLIC_URL/api/auth/callback/account"
-    nm_log "Post-logout URL ..... $NM_PUBLIC_URL/"
+    nm_log "Post-logout URL ..... $NM_PUBLIC_URL/ (optional: this app version does not use it, register it only if your issuer insists on one)"
     nm_log "Token endpoint auth .. private_key_jwt, signing algorithm ES256"
     nm_log "PKCE ................. S256"
     nm_log "Scopes ............... openid profile email"

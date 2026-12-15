@@ -18,8 +18,12 @@ NM_US=$'\x1f'                                   # field separator: a control cha
 # reorder/hide text: soft hyphen, combining grapheme joiner, bidi marks/embeddings/overrides/isolates,
 # Hangul and Mongolian fillers/selectors, zero-width and word-joiner/invisible-operator characters,
 # line/paragraph separators, variation selectors (and the supplement), BOM, Halfwidth Hangul filler,
-# interlinear annotation marks, and the Unicode TAG block (which can carry hidden ASCII text).
-NM_SIGNIN_BAD_CHARS='[\u0001-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]'
+# interlinear annotation marks, the Unicode TAG block (which can carry hidden ASCII text), invisible
+# format characters (Egyptian hieroglyph, shorthand and musical format controls) and ALL 66
+# noncharacters (U+FDD0-FDEF and U+nFFFE/U+nFFFF of every plane). The noncharacters matter most:
+# psql silently DROPS the ones of planes 1-16 when it prints, so a subject holding one would look
+# clean while differing from the stored value.
+NM_SIGNIN_BAD_CHARS='[\u0001-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufdd0-\ufdef\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\ufffe-\uffff\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U0001fffe-\U0001ffff\U0002fffe-\U0002ffff\U0003fffe-\U0003ffff\U0004fffe-\U0004ffff\U0005fffe-\U0005ffff\U0006fffe-\U0006ffff\U0007fffe-\U0007ffff\U0008fffe-\U0008ffff\U0009fffe-\U0009ffff\U000afffe-\U000affff\U000bfffe-\U000bffff\U000cfffe-\U000cffff\U000dfffe-\U000dffff\U000e0000-\U000e007f\U000e0100-\U000e01ef\U000efffe-\U000effff\U000ffffe-\U000fffff\U0010fffe-\U0010ffff]'
 
 # nm_sql_clean <column> [max]: SQL for one sanitized text column: NULL or empty -> '-', bad
 # characters -> '?', longer than the cap -> first max characters plus '...'. Only max+1

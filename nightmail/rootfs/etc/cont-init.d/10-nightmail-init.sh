@@ -84,11 +84,19 @@ check_signin_key() {
 # Generated once on the first start; public material is shown while no client id is
 # configured, so the key can be registered first.
 setup_signin_client() {
-    local client_id
+    local client_id generated=0
+    [[ -e $NM_OIDC_KEY ]] || generated=1
     nm_oidc_ensure_key || die "could not create $NM_OIDC_KEY"
     client_id=$(nm_opt account_client_id)
     if [[ -n $client_id ]]; then
         nm_log "sign-in client configured: issuer=$(nm_opt account_issuer) client_id=$client_id"
+        # A key that was just generated while a client is already registered (the file was lost or
+        # deleted): that client still holds the OLD public key, and the only place the user can see
+        # the new one is this log. Not needed when the option key is in use (it wins over the file).
+        if (( generated )) && [[ -z $(nm_opt account_client_private_key) ]]; then
+            nm_warn "a NEW sign-in key was generated; the client $client_id registered with your issuer still holds the OLD public key. Register this new public key with it, or restore the old key (backup of /data/secrets, or paste it into the option account_client_private_key)."
+            nm_print_registration || die "could not print the sign-in registration details"
+        fi
     else
         nm_print_registration || die "could not print the sign-in registration details"
     fi
