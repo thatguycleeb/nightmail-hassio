@@ -23,6 +23,7 @@ options:
   account_client_id: ""
   account_client_private_key: ""
   account_required_acr: ""
+  account_id_token_alg: "ES256"
   allowed_subjects: []
   enable_live_ses: false
   default_ses_region: "us-east-1"
@@ -34,6 +35,7 @@ schema:
   account_client_id: "str?"
   account_client_private_key: "password?"
   account_required_acr: "str?"
+  account_id_token_alg: "list(ES256|RS256)"
   allowed_subjects:
     - "str"
   enable_live_ses: "bool"

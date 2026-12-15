@@ -54,6 +54,37 @@ nm_opt_list() {
     ' <<<"$json"
 }
 
+# nm_opt_raw <key>: like nm_opt but byte-exact (no trimming, no trailing newline), for values that must
+# match exactly. "" when unset or null; a value that is not a string prints as its JSON text, so it can
+# never match anything valid. Capture it as v=$(nm_opt_raw k; printf x); v=${v%x} to keep trailing newlines.
+nm_opt_raw() {
+    local json='{}'
+    [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
+    jq -j --arg k "$1" '.[$k] as $v | if $v == null then "" elif ($v | type) == "string" then $v else ($v | tojson) end' <<<"$json"
+}
+
+# nm_resolve_id_token_alg: sets NM_ID_TOKEN_ALG to the algorithm the app expects the issuer to sign ID
+# tokens with (option account_id_token_alg; unset, null or empty means ES256). Only the exact values
+# ES256 and RS256 are accepted (no trimming, no case folding), so a typo stops the app here instead of
+# failing at the first sign-in with upstream's "unexpected JWT alg". Returns 1 with NM_ID_TOKEN_ALG_ERROR
+# set (naming the option and the allowed values) otherwise. It does not affect how the app authenticates
+# to the issuer (private_key_jwt with the ES256 key).
+nm_resolve_id_token_alg() {
+    local value
+    NM_ID_TOKEN_ALG=ES256
+    NM_ID_TOKEN_ALG_ERROR=
+    value=$(nm_opt_raw account_id_token_alg; printf x)
+    value=${value%x}
+    case $value in
+        '' | ES256) return 0 ;;
+        RS256) NM_ID_TOKEN_ALG=RS256; return 0 ;;
+    esac
+    NM_ID_TOKEN_ALG=
+    value=${value:0:30}
+    NM_ID_TOKEN_ALG_ERROR="account_id_token_alg '${value//[^[:print:]]/?}' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): the signing algorithm your OIDC issuer uses for this client's ID tokens. Leave it empty for ES256."
+    return 1
+}
+
 # nm_check_allowed_subjects: every item must be a non-empty string without a
 # comma, because upstream splits AUTH_ALLOWED_SUBJECTS on commas. Returns 1 with
 # NM_SUBJECTS_ERROR set (naming the item, never its value).
@@ -171,6 +202,7 @@ nm_oidc_public_jwk() { nm_oidc_key_json | nm_oidc_key public; }
 nm_cli_keygen() {
     local problem
     nm_resolve_public_url || { nm_err "$NM_PUBLIC_URL_ERROR"; return 1; }
+    nm_resolve_id_token_alg || { nm_err "$NM_ID_TOKEN_ALG_ERROR"; return 1; }
     if [[ -z $(nm_opt account_client_private_key) ]]; then
         nm_oidc_ensure_key || return 1
         problem=$(nm_oidc_file_problem) || { nm_err "$problem"; return 1; }
@@ -184,6 +216,7 @@ nm_cli_keygen() {
 # Needs NM_PUBLIC_URL (nm_resolve_public_url).
 nm_print_registration() {
     local pub
+    nm_resolve_id_token_alg || { nm_err "$NM_ID_TOKEN_ALG_ERROR"; return 1; }
     pub=$(nm_oidc_public_jwk) || { nm_err "could not read the OIDC client key"; return 1; }
     nm_log "=================== SIGN-IN SETUP: register this client with your OIDC issuer ==================="
     if (( NM_PUBLIC_URL_FALLBACK )); then
@@ -198,8 +231,12 @@ nm_print_registration() {
     nm_log "PKCE ................. S256"
     nm_log "Scopes ............... openid profile email"
     nm_log "Response / grant ..... code / authorization_code"
-    nm_log "ID token signing alg . ES256"
-    nm_log "(if your issuer signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer)"
+    nm_log "ID token signing alg . $NM_ID_TOKEN_ALG"
+    if [[ $NM_ID_TOKEN_ALG == RS256 ]]; then
+        nm_log "(this app expects ID tokens signed with RS256: make sure your issuer signs this client's ID tokens with RS256; most Keycloak/Authentik setups do by default)"
+    else
+        nm_log "(if your issuer signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer, or set the app option account_id_token_alg to RS256)"
+    fi
     nm_log "(pushed authorization requests, and DPoP with ES256, are used automatically when the issuer advertises them; nothing to set)"
     nm_log "Public key (JWK), one line:"
     nm_log "$pub"
@@ -255,6 +292,7 @@ nm_export_if() { # <name> <value>
 nm_export_app_env() {
     local live client_id client_key pw root s3_id s3_key
     nm_resolve_public_url || { nm_err "$NM_PUBLIC_URL_ERROR"; return 1; }
+    nm_resolve_id_token_alg || { nm_err "$NM_ID_TOKEN_ALG_ERROR"; return 1; }
     pw=$(nm_secret pg_password)
 
     root=$(nm_secret root_secret)
@@ -274,13 +312,15 @@ nm_export_app_env() {
     nm_export_if AUTH_ALLOWED_SUBJECTS "$(nm_opt_list allowed_subjects)"
     nm_export_if DEFAULT_SES_REGION "$(nm_opt default_ses_region)"
 
-    # Sign-in client: both values or neither. The key goes into the environment
-    # as one JSON string (never argv): the option if set, else the generated file.
+    # Sign-in client: all of these or none. The key goes into the environment as one JSON
+    # string (never argv): the option if set, else the generated file. The ID token algorithm
+    # (never empty: ES256 or RS256) only means something together with the client.
     client_id=$(nm_opt account_client_id)
     if [[ -n $client_id ]]; then
         client_key=$(nm_oidc_key_json || true)
         if [[ -n $client_key ]]; then
             export ACCOUNT_CLIENT_ID="$client_id" ACCOUNT_CLIENT_PRIVATE_KEY="$client_key"
+            export ACCOUNT_ID_TOKEN_ALG="$NM_ID_TOKEN_ALG"
         fi
     fi
 

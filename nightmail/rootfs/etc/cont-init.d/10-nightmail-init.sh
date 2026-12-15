@@ -54,6 +54,7 @@ check_root_secret() {
 check_options_values() {
     nm_resolve_public_url || die "$NM_PUBLIC_URL_ERROR"
     nm_check_allowed_subjects || die "$NM_SUBJECTS_ERROR"
+    nm_resolve_id_token_alg || die "$NM_ID_TOKEN_ALG_ERROR"
 }
 
 check_public_url() {
@@ -89,7 +90,7 @@ setup_signin_client() {
     nm_oidc_ensure_key || die "could not create $NM_OIDC_KEY"
     client_id=$(nm_opt account_client_id)
     if [[ -n $client_id ]]; then
-        nm_log "sign-in client configured: issuer=$(nm_opt account_issuer) client_id=$client_id"
+        nm_log "sign-in client configured: issuer=$(nm_opt account_issuer) client_id=$client_id id_token_alg=$NM_ID_TOKEN_ALG"
         # A key that was just generated while a client is already registered (the file was lost or
         # deleted): that client still holds the OLD public key, and the only place the user can see
         # the new one is this log. Not needed when the option key is in use (it wins over the file).
