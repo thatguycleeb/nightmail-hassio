@@ -71,13 +71,20 @@ bootstrap_garage_layout() {
 # in /proc/<pid>/cmdline. The admin API (loopback only) takes it in a request body
 # instead, and curl reads its whole config, token and body included, from stdin.
 import_s3_key() { # <key id>
-    local id=$1 secret token cfg
+    local id=$1 secret token cfg code
     secret=$(nm_secret s3_secret)
     token=$(nm_secret garage_admin_token)
     [[ $id =~ ^GK[0-9a-f]{24}$ && $secret =~ ^[0-9a-f]{64}$ && $token =~ ^[0-9a-f]+$ ]] ||
         { nm_err "api: stored S3 credentials have an unexpected format"; return 1; }
     cfg=$(printf 'url = "http://127.0.0.1:3903/v2/ImportKey"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\ndata = "{\\"accessKeyId\\":\\"%s\\",\\"secretAccessKey\\":\\"%s\\",\\"name\\":\\"nightmail-app\\"}"\n' "$token" "$id" "$secret")
-    curl -fsS --max-time 15 -o /dev/null -K - <<<"$cfg"
+    code=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -K - <<<"$cfg") || return 1
+    case $code in
+        2??) return 0 ;;
+        409) # The caller only gets here when `key info` found no such key.
+            nm_err "api: Garage refused to import the app's S3 access key (HTTP 409) although the key does not exist. The key was deleted inside Garage, and Garage never lets a deleted key id be used again. To recover: stop the app, delete /data/secrets/s3_key_id and /data/secrets/s3_secret, then start the app again; init generates a new key pair and the bootstrap imports it. Objects already stored are not affected, because access is granted per bucket." ;;
+        *) nm_err "api: importing the S3 access key failed (HTTP $code)" ;;
+    esac
+    return 1
 }
 
 bootstrap_garage_bucket() {

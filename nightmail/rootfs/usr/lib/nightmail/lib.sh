@@ -48,7 +48,7 @@ nm_check_allowed_subjects() {
     [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
     NM_SUBJECTS_ERROR=$(jq -r '
         (.allowed_subjects // []) as $a
-        | if ($a | type) != "array" then "allowed_subjects must be a list"
+        | if ($a | type) != "array" then "must be a list"
           else [$a | to_entries[] | .key as $i | .value as $v
             | if ($v | type) != "string" then "item \($i + 1) is not a string"
               elif ($v | gsub("^\\s+|\\s+$"; "") | length) == 0 then "item \($i + 1) is empty"

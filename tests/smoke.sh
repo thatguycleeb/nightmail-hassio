@@ -25,8 +25,8 @@ else
     OWN_WORK=1
 fi
 WORK=$(cd "$WORK" && pwd)
-NAMES=(nm-phase2-a nm-phase2-b nm-phase2-c nm-phase2-e nm-phase2-f nm-phase2-probe)
-DIRS=(a b c e f)
+NAMES=(nm-phase2-a nm-phase2-b nm-phase2-c nm-phase2-e nm-phase2-f nm-phase2-g nm-phase2-probe)
+DIRS=(a b c e f g)
 APORT=${NM_SMOKE_PORT_A:-18787}
 BPORT=${NM_SMOKE_PORT_B:-18788}
 PASSES=0
@@ -57,6 +57,7 @@ cleanup() {
             rmdir "$WORK/$n" 2>/dev/null
         fi
     done
+    rm -rf "$WORK/shims-trace" "$WORK/shims-initdb"
     if (( OWN_WORK )); then rmdir "$WORK" 2>/dev/null; fi
     return 0
 }
@@ -154,55 +155,131 @@ HBA_PROBES=(
     "unix socket, OS user root, role postgres|0|psql -w -h /run/postgresql -U postgres -d postgres"
 )
 
-# hba_probe <container> <uid> <command>: 0 when Postgres refused the connection.
-hba_probe() {
-    local out
-    out=$(docker exec -u "$2" "$1" sh -c "PGCONNECT_TIMEOUT=5 $3 -Atc 'select 1' 2>&1") && return 1
-    grep -Eq 'authentication failed|no pg_hba.conf entry' <<<"$out"
+# hba_outcome <container> <uid> <command>: prints exactly one of
+#   refused    exit != 0 with an authentication / pg_hba message
+#   connected  the connection succeeded
+#   error      anything else (timeout, missing binary, ...): never counts as a refusal
+hba_outcome() {
+    local out rc
+    out=$(docker exec -u "$2" "$1" sh -c "PGCONNECT_TIMEOUT=5 $3 -Atc 'select 1' 2>&1"); rc=$?
+    if (( rc == 0 )); then echo connected
+    elif grep -Eq 'authentication failed|no pg_hba.conf entry' <<<"$out"; then echo refused
+    else echo error
+    fi
 }
 
-# hba_unrefused <container>: labels of the probes that were NOT refused.
-hba_unrefused() {
+# hba_report <container>: one "label|outcome" line per probe.
+hba_report() {
     local row label uid cmd
     for row in "${HBA_PROBES[@]}"; do
         IFS='|' read -r label uid cmd <<<"$row"
-        hba_probe "$1" "$uid" "$cmd" || printf '%s\n' "$label"
+        printf '%s|%s\n' "$label" "$(hba_outcome "$1" "$uid" "$cmd")"
     done
+}
+
+# hba_all_refused <container>: every probe reported the explicit outcome "refused".
+hba_all_refused() { [[ $(hba_report "$1" | grep -c '|refused$') == "${#HBA_PROBES[@]}" ]]; }
+
+# wait_for_log <container> <from-line> <fixed string> <timeout-seconds>
+wait_for_log() {
+    local i
+    for ((i = 0; i < $4 * 2; i++)); do
+        docker logs "$1" 2>&1 | tail -n +"$(($2 + 1))" | grep -qF -- "$3" && return 0
+        sleep 0.5
+    done
+    return 1
 }
 
 hba_reload() { docker exec "$1" s6-setuidgid postgres psql -h /run/postgresql -U postgres -Atc 'select pg_reload_conf()' >/dev/null && sleep 1; }
 
-# Sweeps every process's argv. Used for the SECRET values only (not the S3 access key ID, which is an
-# identifier: it is legitimately an argument of `garage key info` / `bucket allow` and shows in S3 logs).
-ARGV_SECRETS='pg_password s3_secret root_secret garage_rpc_secret garage_admin_token'
-# argv_poller <seconds>: script run inside a container. Builds the pattern file once all secrets exist,
-# runs a positive control (a secret placed in argv on purpose must be seen), then counts sweeps of
-# /proc/*/cmdline that contained a secret. Result "<control 0|1> <hit sweeps>" -> /dev/shm/argv.result.
-argv_poller() {
-    cat <<POLLER
-until [ -s /data/secrets/s3_secret ]; do :; done
-umask 077
-for f in $ARGV_SECRETS; do cat /data/secrets/\$f; echo; done >/dev/shm/pat
-sweep() { cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -q -F -f /dev/shm/pat; }
-sh -c 'sleep 2; :' _ "\$(cat /data/secrets/pg_password)" &
-sleep 0.2
-if sweep; then c=1; else c=0; fi
-wait
-end=\$((SECONDS + $1)); n=0
-while (( SECONDS < end )); do if sweep; then n=\$((n + 1)); fi; done
-echo "\$c \$n" >/dev/shm/argv.result
-rm -f /dev/shm/pat
-POLLER
+# ---------------------------------------------------------------------------
+# Exec tracing. A test-only directory of PATH shims is bind-mounted read-only and put first on PATH
+# (`docker run -e PATH=...`). Every shim appends its full argv to /dev/shm/argv-trace.log and then execs
+# the real binary, so each process is recorded deterministically however short-lived it is (sampling
+# /proc cannot promise that). The log is compared against the secrets inside the container only.
+# ---------------------------------------------------------------------------
+TRACE_LOG=/dev/shm/argv-trace.log
+TRACED_BINARIES=(psql garage curl jq initdb pg_ctl node awk sed grep cat)
+
+make_trace_shims() { # <dir>
+    local bin
+    mkdir -p "$1"
+    cat >"$1/trace-shim" <<'SHIM'
+#!/bin/sh
+# test-only: record argv (fields separated by \037), then run the real binary
+name=${0##*/}
+us=$(printf '\037')
+line=$name
+for a in "$@"; do line=$line$us$a; done
+( umask 0; printf '%s\n' "$line" >>/dev/shm/argv-trace.log )
+# drop the shim directory wherever it sits in PATH (s6 may put its own directories first)
+rest=
+oldifs=$IFS
+IFS=:
+for d in $PATH; do
+    if [ "$d" != /nm-shims ]; then rest=${rest:+$rest:}$d; fi
+done
+IFS=$oldifs
+PATH=$rest
+exec "$name" "$@"
+SHIM
+    chmod 0755 "$1/trace-shim"
+    for bin in "${TRACED_BINARIES[@]}"; do ln -sf trace-shim "$1/$bin"; done
 }
 
-# argv_result <container> <timeout>: waits for the poller and prints "<control> <hits>".
-argv_result() {
-    local i
-    for ((i = 0; i < $2 * 2; i++)); do
-        docker exec "$1" test -e /dev/shm/argv.result 2>/dev/null && { docker exec "$1" cat /dev/shm/argv.result; return 0; }
-        sleep 0.5
+IMAGE_PATH=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^PATH=//p')
+
+# run_traced <name> <dir> [docker run args...]: run_container with the shims first on PATH.
+run_traced() {
+    local name=$1 dir=$2
+    shift 2
+    run_container "$name" "$dir" -v "$WORK/shims-trace:/nm-shims:ro" -e "PATH=/nm-shims:$IMAGE_PATH" "$@"
+}
+
+# trace_lines <container>: number of lines in the trace log so far.
+trace_lines() { docker exec "$1" sh -c "wc -l <$TRACE_LOG 2>/dev/null || echo 0"; }
+
+# trace_check <container> <from-line> <sentinel>: runs inside the container and prints
+#   binaries <names of traced binaries seen since from-line>
+#   control <number of traced lines carrying the sentinel>
+#   leaks <binary name>   (one line per leaking binary; the values themselves are never printed)
+#   error <text>          (the check itself could not run)
+trace_check() {
+    docker exec -e SENT="$3" "$1" bash -c '
+        log=/dev/shm/argv-trace.log; from=$1; umask 077
+        for f in pg_password s3_secret root_secret garage_rpc_secret garage_admin_token; do
+            [ -s /data/secrets/$f ] || { echo "error secret $f is missing or empty"; exit 0; }   # an empty pattern would match everything
+            cat /data/secrets/$f; echo
+        done >/dev/shm/pat
+        tail -n +"$((from + 1))" "$log" >/dev/shm/seg
+        # A record starts with a traced binary name; arguments that contain newlines (jq programs) continue it.
+        re="^(psql|garage|curl|jq|initdb|pg_ctl|node|awk|sed|grep|cat)$"
+        echo "binaries $(awk -F"$(printf "\037")" -v re="$re" "\$1 ~ re {print \$1}" /dev/shm/seg | sort -u | tr "\n" " ")"
+        echo "control $(grep -c -F -e "$SENT" /dev/shm/seg)"
+        grep -n -F -f /dev/shm/pat /dev/shm/seg | cut -d: -f1 >/dev/shm/hits
+        awk -F"$(printf "\037")" -v re="$re" "NR == FNR {h[\$1] = 1; next} \$1 ~ re {rec = \$1} h[FNR] {print \"leaks \" rec}" /dev/shm/hits /dev/shm/seg | sort -u
+        rm -f /dev/shm/pat /dev/shm/seg /dev/shm/hits' _ "$2"
+}
+
+# The short-lived positive control: a sentinel carried in argv of a few-millisecond process through the
+# same shim path the services use (including the uid switch). A tracer that misses short processes fails.
+trace_control() { # <container> <sentinel>
+    docker exec "$1" psql -V "$2" >/dev/null
+    docker exec "$1" s6-setuidgid postgres psql -V "$2" >/dev/null
+    docker exec "$1" s6-setuidgid garage garage --version "$2" >/dev/null
+}
+
+# Static companion check on the shipped scripts: no secret-bearing variable inside the argument list of
+# psql / garage / curl (stdin redirections are fine). The trace is the real test; this catches it earlier.
+static_argv_check() {
+    local f hits=0
+    for f in "$ROOT"/nightmail/rootfs/etc/services.d/*/run "$ROOT"/nightmail/rootfs/etc/cont-init.d/* "$ROOT"/nightmail/rootfs/usr/lib/nightmail/lib.sh; do
+        if grep -vE '^[[:space:]]*#' "$f" | grep -nE '\b(psql|psql_admin|garage|garage_cli|curl)\b[^<|#]*(\$\{?(pw|secret|token|cfg|root|s3_key|rpc|admin)\b|nm_secret|[[:space:]]-v[[:space:]]+pw=)'; then
+            echo "      ^ in $f"
+            hits=$((hits + 1))
+        fi
     done
-    return 1
+    (( hits == 0 ))
 }
 
 # ---------------------------------------------------------------------------
@@ -352,23 +429,14 @@ dx $A rm -f /dev/shm/pat
 section "3b. pg_hba: only the two intended rules"
 check "pg_hba: app role + right password over TCP works" test "$(dx $A sh -c 'PGPASSWORD=$(cat /data/secrets/pg_password) psql -h 127.0.0.1 -U nightmail -d nightmail -Atc "select current_user"')" = nightmail
 check "pg_hba: postgres OS user over the unix socket works (peer)" test "$(dx $A "${PSQL[@]}" 'select current_user')" = postgres
-for row in "${HBA_PROBES[@]}"; do
-    IFS='|' read -r label uid cmd <<<"$row"
-    check "pg_hba refuses: $label" hba_probe $A "$uid" "$cmd"
-done
+while IFS='|' read -r label outcome; do
+    check "pg_hba: $label -> $outcome (want refused)" test "$outcome" = refused
+done < <(hba_report $A)
 check "pg_hba.conf holds exactly the two intended rules" test "$(dx $A sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
 
 # ---------------------------------------------------------------------------
-section "8b. secrets never appear in any process's argv (api restart; first start is in section 13)"
-dx -d $A bash -c "$(argv_poller 14)" _
-dx -d $A s6-svc -r /run/service/api
-read -r CONTROL HITS < <(argv_result $A 40)
-LOGS_RESTART=$(docker logs --tail 40 $A 2>&1)
-check "api restart ran the bootstrap again" has 'api: running database migrations' "$LOGS_RESTART"
-check "control: the poller sees a secret placed in argv on purpose" test "${CONTROL:-0}" = 1
-check "no secret value in any /proc/*/cmdline during the api restart (hit sweeps=${HITS:-?})" test "${HITS:-1}" = 0
-check "api is ready again" ready_ok $APORT 60
-dx $A rm -f /dev/shm/argv.result
+section "8b. static: no secret-bearing variable in the argument list of psql / garage / curl"
+check "shipped scripts keep secrets out of command arguments (the exec trace in section 13 is the real test)" static_argv_check
 
 # ---------------------------------------------------------------------------
 section "6/7. persistence, graceful stop, restart"
@@ -442,19 +510,28 @@ check "(f) no empty variable at all in the API env (found: ${EMPTY:-none})" test
 check "S3_REGION and DEFAULT_SES_REGION are non-empty" test -n "$(env_value $B S3_REGION)$(env_value $B DEFAULT_SES_REGION)" -a -n "$(env_value $B S3_REGION)" -a -n "$(env_value $B DEFAULT_SES_REGION)"
 check "PUBLIC_URL fell back to http://127.0.0.1:8787" test "$(env_value $B PUBLIC_URL)" = http://127.0.0.1:8787
 info "API env names (b): $(tr '\n' ' ' <<<"$BNAMES")"
-# pg_hba self-test on a scratch container: the probes must notice a loosened pg_hba.conf,
-# and the next init must heal it back to the two intended rules.
+# pg_hba self-test on a scratch container: after each loosening of pg_hba.conf EXACTLY the expected probes
+# must report "connected" and every other probe an explicit "refused" (a probe that can never connect, or
+# that errors, cannot hide). Then the next init must heal the file back to the two intended rules.
 HBA=/data/postgres/pg_hba.conf
-for mutation in 'host all all 127.0.0.1/32 trust' 'local all all trust'; do
+MUTATIONS=('host all all 127.0.0.1/32 trust' 'local all all trust')
+EXPECTED=(
+    "$(printf '%s\n' 'postgres role, TCP, no password' 'postgres role, TCP, with a password' 'nightmail role, TCP, right password, database postgres' 'nightmail role, TCP, right password, database template1' | sort)"
+    "$(printf '%s\n' 'unix socket, OS user nightmail, role nightmail' 'unix socket, OS user garage, role nightmail' | sort)"
+)
+for i in "${!MUTATIONS[@]}"; do
+    mutation=${MUTATIONS[$i]}
     dx $B sh -c "echo '$mutation' >>$HBA"
     hba_reload $B
-    MISSED=$(hba_unrefused $B)
-    info "pg_hba mutation '$mutation' let these probes connect: $(tr '\n' ';' <<<"$MISSED")"
-    check "pg_hba probes catch the mutation '$mutation'" test -n "$MISSED"
+    REPORT=$(hba_report $B)
+    CONNECTED=$(awk -F'|' '$2 == "connected" {print $1}' <<<"$REPORT" | sort)
+    info "pg_hba mutation '$mutation' let these probes connect: $(tr '\n' ';' <<<"$CONNECTED")"
+    check "mutation '$mutation': exactly the expected probes connect" test "$CONNECTED" = "${EXPECTED[$i]}"
+    check "mutation '$mutation': every other probe reports an explicit refusal (none errored)" test -z "$(awk -F'|' '$2 != "connected" && $2 != "refused"' <<<"$REPORT")" -a "$(wc -l <<<"$REPORT")" = "${#HBA_PROBES[@]}"
     dx $B /etc/cont-init.d/10-nightmail-init.sh >/dev/null
     hba_reload $B
     check "init healed pg_hba.conf back to the two intended rules" test "$(dx $B sh -c "grep -cvE '^[[:space:]]*(#|\$)' $HBA")" = 2
-    check "all pg_hba probes refused again after the heal" test -z "$(hba_unrefused $B)"
+    check "all ${#HBA_PROBES[@]} pg_hba probes report refused again after the heal" hba_all_refused $B
 done
 docker rm -f $B >/dev/null
 
@@ -539,27 +616,51 @@ check "wrong Postgres major: data untouched (PG_VERSION still 16, postgresql.con
 docker rm -f $C >/dev/null
 
 # ---------------------------------------------------------------------------
-section "13. interrupted first start: leftover scratch cluster, empty /data/postgres"
-# Deterministic stand-in for a kill during initdb: a junk scratch cluster that already has a PG_VERSION
-# (initdb writes it early) and an empty pre-created /data/postgres.
+section "13. first start from an interrupted state, traced: no secret in any argv"
+# A junk scratch cluster that already has a PG_VERSION and an empty pre-created /data/postgres.
+# The container runs with the exec-trace shims first on PATH (first start AND an api restart are traced).
 F=nm-phase2-f
+make_trace_shims "$WORK/shims-trace"
 mkdir -p "$WORK/f/postgres" "$WORK/f/postgres.initdb"
 echo 17 >"$WORK/f/postgres.initdb/PG_VERSION"
 echo junk >"$WORK/f/postgres.initdb/leftover.txt"
 write_options "$WORK/f" "$(default_options http://127.0.0.1:8787)"
-run_container $F "$WORK/f"
-dx -d $F bash -c "$(argv_poller 25)" _
+run_traced $F "$WORK/f"
 check "app becomes ready from that state" ready_inside $F 120
-read -r CONTROL HITS < <(argv_result $F 60)
-check "first start: control sees a secret placed in argv on purpose" test "${CONTROL:-0}" = 1
-check "first start (initdb, role, key import, migrate): no secret value in any /proc/*/cmdline (hit sweeps=${HITS:-?})" test "${HITS:-1}" = 0
-dx $F rm -f /dev/shm/argv.result
+SENT="nm-sentinel-$RANDOM$RANDOM"
+trace_control $F "$SENT"
+TRACE=$(trace_check $F 0 "$SENT")
+SEEN=$(sed -n 's/^binaries //p' <<<"$TRACE")
+info "first start, traced binaries: $SEEN"
+for bin in initdb psql garage curl node jq; do
+    check "first start traced a call to $bin (the shims really sit on the services' PATH)" has " $bin " " $SEEN"
+done
+check "positive control: the 3 short-lived sentinel processes were traced (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = 3
+check "first start (initdb, role, key import, migrate): no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
+
 FLOGS=$(docker logs $F 2>&1)
 check "a new cluster was initialised" has 'initialising a new PostgreSQL cluster' "$FLOGS"
 check "the leftover scratch directory is gone and its junk did not reach the cluster" test -z "$(dx $F sh -c 'ls -d /data/postgres.initdb /data/postgres/leftover.txt 2>/dev/null')"
 check "migrations applied ($EXPECTED_MIGRATIONS)" test "$(dx $F "${PSQL[@]}" 'select count(*) from nightmail_migrations')" = "$EXPECTED_MIGRATIONS"
 check "fresh cluster pg_hba.conf holds exactly the two intended rules" test "$(dx $F sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
-check "fresh cluster: every pg_hba probe is refused" test -z "$(hba_unrefused $F)"
+check "fresh cluster: every pg_hba probe reports refused" hba_all_refused $F
+
+# API restart, traced from the current end of the trace log.
+SENT2="nm-sentinel-$RANDOM$RANDOM"
+FROM=$(trace_lines $F)
+LOG_FROM=$(docker logs $F 2>&1 | wc -l)
+dx -d $F s6-svc -r /run/service/api
+check "api restart ran the bootstrap again" wait_for_log $F "$LOG_FROM" 'api: running database migrations' 60
+check "api is ready again" ready_inside $F 60
+trace_control $F "$SENT2"
+TRACE=$(trace_check $F "$FROM" "$SENT2")
+SEEN=$(sed -n 's/^binaries //p' <<<"$TRACE")
+info "api restart, traced binaries: $SEEN"
+for bin in psql garage node; do
+    check "api restart traced a call to $bin" has " $bin " " $SEEN"
+done
+check "positive control seen during the api restart window (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = 3
+check "api restart: no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
 
 # ---------------------------------------------------------------------------
 section "14. root secret is never regenerated over an existing database"
@@ -582,6 +683,59 @@ for variant in missing empty; do
     check "other secrets untouched" test "$(in_data f 'cd /d/secrets && sha256sum pg_password s3_secret')" = "$SUM_OTHERS"
 done
 docker rm -f $F >/dev/null
+
+# ---------------------------------------------------------------------------
+section "15. initdb interrupted after it wrote PG_VERSION (test-only initdb shim), then the same volume restarts"
+G=nm-phase2-g
+mkdir -p "$WORK/shims-initdb"
+cat >"$WORK/shims-initdb/initdb" <<'SHIM'
+#!/bin/sh
+# test-only: behave like an initdb that dies after writing PG_VERSION into its -D directory
+while [ $# -gt 0 ]; do
+    if [ "$1" = -D ]; then dir=$2; fi
+    shift
+done
+echo 17 >"$dir/PG_VERSION"
+echo "shim: initdb interrupted after writing PG_VERSION" >&2
+exit 1
+SHIM
+chmod 0755 "$WORK/shims-initdb/initdb"
+write_options "$WORK/g" "$(default_options http://127.0.0.1:8787)"
+run_container $G "$WORK/g" -v "$WORK/shims-initdb:/nm-shims:ro" -e "PATH=/nm-shims:$IMAGE_PATH"
+GCODE=$(timeout 90 docker wait $G 2>/dev/null)
+GLOGS=$(docker logs $G 2>&1)
+check "interrupted initdb: init stops the container (exit ${GCODE:-none}) after the shim ran" test -n "$GCODE" -a "${GCODE:-0}" != 0 -a -n "$(grep -F 'shim: initdb interrupted' <<<"$GLOGS")"
+check "interrupted initdb: /data/postgres does not look like a cluster (no PG_VERSION)" in_data g 'test ! -e /d/postgres/PG_VERSION'
+docker rm -f $G >/dev/null
+run_container $G "$WORK/g"
+check "same volume, no shim: the app becomes ready" ready_inside $G 60
+GLOGS=$(docker logs $G 2>&1)
+check "same volume, no shim: a new cluster was initialised" has 'initialising a new PostgreSQL cluster' "$GLOGS"
+check "same volume, no shim: migrations applied ($EXPECTED_MIGRATIONS)" test "$(dx $G "${PSQL[@]}" 'select count(*) from nightmail_migrations')" = "$EXPECTED_MIGRATIONS"
+check "same volume, no shim: pg_hba.conf holds exactly the two intended rules" test "$(dx $G sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
+check "same volume, no shim: the scratch directory is gone" in_data g 'test ! -e /d/postgres.initdb'
+
+# ---------------------------------------------------------------------------
+section "16. S3 key deleted inside Garage: one clear error, and the documented recovery works"
+docker cp "$HERE/s3-smoke.mjs" $G:/tmp/s3-smoke.mjs
+DX_ENV=()
+run_in_app_env $G /tmp/s3-smoke.mjs put-marker >/dev/null 2>&1
+dx $G bash -c 's6-setuidgid garage garage -c /data/garage/garage.toml key delete --yes "$(cat /data/secrets/s3_key_id)"' >/dev/null
+LOG_FROM=$(docker logs $G 2>&1 | wc -l)
+dx -d $G s6-svc -r /run/service/api
+check "api logs the clear 409 paragraph" wait_for_log $G "$LOG_FROM" 'was deleted inside Garage' 60
+KEYLOG=$(docker logs $G 2>&1 | tail -n +"$((LOG_FROM + 1))")
+check "the error names the recovery (delete s3_key_id and s3_secret, start again)" has 'delete /data/secrets/s3_key_id and /data/secrets/s3_secret' "$KEYLOG"
+check "no bare curl error line any more" test -z "$(grep 'curl: (22)' <<<"$KEYLOG")"
+check "the logs carry no secret value" test "$(docker logs $G 2>&1 | docker exec -i $G bash -c 'for f in pg_password s3_secret root_secret garage_rpc_secret garage_admin_token; do cat /data/secrets/$f; echo; done >/dev/shm/pat; grep -c -F -f /dev/shm/pat -; rm -f /dev/shm/pat')" = 0
+docker stop -t 60 $G >/dev/null
+in_data g 'rm -f /d/secrets/s3_key_id /d/secrets/s3_secret'
+docker start $G >/dev/null
+check "recovery: the app becomes ready with a regenerated key pair" ready_inside $G 90
+docker cp "$HERE/s3-smoke.mjs" $G:/tmp/s3-smoke.mjs
+check "recovery: the SDK works with the new key (Put/Get/List/Delete)" run_in_app_env $G /tmp/s3-smoke.mjs
+check "recovery: an object stored before the deletion is still readable" run_in_app_env $G /tmp/s3-smoke.mjs check-marker
+docker rm -f $G >/dev/null
 
 # ---------------------------------------------------------------------------
 section "summary"
