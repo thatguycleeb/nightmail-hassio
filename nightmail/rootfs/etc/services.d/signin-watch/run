@@ -1,0 +1,12 @@
+#!/usr/bin/with-contenv bash
+# Logs every refused sign-in as one sanitized line (see signin.sh). The loop reads
+# data an OIDC issuer controls, so it runs as the unprivileged `nightmail` user; the
+# only secret it holds is the app role's database password, in its environment.
+set -euo pipefail
+# shellcheck source=../../../usr/lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+nm_record_pid signin-watch
+PGPASSWORD=$(nm_secret pg_password)
+export PGPASSWORD
+exec s6-setuidgid nightmail bash -c 'source /usr/lib/nightmail/lib.sh; nm_signin_watch'

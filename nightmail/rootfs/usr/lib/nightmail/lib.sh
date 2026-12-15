@@ -4,7 +4,9 @@
 # container can be tested with a hand-written options file.
 
 NM_OPTIONS=${NM_OPTIONS:-/data/options.json}
+NM_LIB=/usr/lib/nightmail
 NM_SECRETS=/data/secrets
+NM_OIDC_KEY=/data/secrets/oidc_client_key.json
 NM_GARAGE_DIR=/data/garage
 NM_GARAGE_CONF=/data/garage/garage.toml
 NM_PG_DATA=/data/postgres
@@ -99,6 +101,82 @@ nm_ensure_all_secrets() {
 nm_secret() { cat "$NM_SECRETS/$1"; }
 
 # ---------------------------------------------------------------------------
+# OIDC client key (P-256 private JWK). Keys move on stdin/stdout only, and the
+# helper's error text never contains any part of the key.
+# ---------------------------------------------------------------------------
+
+nm_oidc_key() { node "$NM_LIB/oidc-key.mjs" "$@"; }
+
+# Generated once, never replaced. Written like the other secrets: temp file in
+# the same directory, mode 0600, flushed, renamed.
+nm_oidc_ensure_key() {
+    local tmp
+    [[ -s $NM_OIDC_KEY ]] && return 0
+    [[ -d $NM_SECRETS ]] || { nm_err "$NM_SECRETS does not exist"; return 1; }
+    tmp=$(umask 077 && mktemp "$NM_SECRETS/.new.XXXXXX")
+    if ! { nm_oidc_key generate >"$tmp" && nm_oidc_key validate <"$tmp"; } 2>/dev/null; then
+        rm -f "$tmp"
+        nm_err "could not generate the OIDC client key"
+        return 1
+    fi
+    chmod 0600 "$tmp"
+    sync
+    mv "$tmp" "$NM_OIDC_KEY"
+    sync
+}
+
+# The key the app uses: the option wins over the generated file.
+nm_oidc_key_json() {
+    local opt
+    opt=$(nm_opt account_client_private_key)
+    if [[ -n $opt ]]; then printf '%s\n' "$opt"; return 0; fi
+    [[ -s $NM_OIDC_KEY ]] && cat "$NM_OIDC_KEY"
+}
+
+# nm_oidc_check_key: prints the reason (never the value) and returns 1 when the
+# effective key is unusable.
+nm_oidc_check_key() {
+    local err
+    err=$(nm_oidc_key_json | nm_oidc_key validate 2>&1) || { printf '%s' "${err:-there is no key}"; return 1; }
+}
+
+nm_oidc_public_jwk() { nm_oidc_key_json | nm_oidc_key public; }
+
+# nm_cli_keygen: nightmail-keygen. Same public_url and key as the services use.
+nm_cli_keygen() {
+    nm_resolve_public_url || { nm_err "$NM_PUBLIC_URL_ERROR"; return 1; }
+    if [[ -z $(nm_opt account_client_private_key) ]]; then
+        nm_oidc_ensure_key || return 1
+    fi
+    nm_oidc_check_key >/dev/null || { nm_err "the OIDC client key is not usable: $(nm_oidc_check_key || true)"; return 1; }
+    nm_print_registration
+}
+
+# nm_print_registration: everything the issuer needs, PUBLIC material only.
+# Needs NM_PUBLIC_URL (nm_resolve_public_url).
+nm_print_registration() {
+    local pub
+    pub=$(nm_oidc_public_jwk) || { nm_err "could not read the OIDC client key"; return 1; }
+    nm_log "=================== SIGN-IN SETUP: register this client with your OIDC issuer ==================="
+    nm_log "Issuer ............... $(nm_opt account_issuer)"
+    nm_log "Client type .......... confidential"
+    nm_log "Redirect URL ........ $NM_PUBLIC_URL/api/auth/callback/account"
+    nm_log "Post-logout URL ..... $NM_PUBLIC_URL/"
+    nm_log "Token endpoint auth .. private_key_jwt, signing algorithm ES256"
+    nm_log "PKCE ................. S256"
+    nm_log "Scopes ............... openid profile email"
+    nm_log "Response / grant ..... code / authorization_code"
+    nm_log "Public key (JWK), one line:"
+    nm_log "$pub"
+    nm_log "Public key as a JWKS (if the issuer asks for a key set):"
+    nm_log "{\"keys\":[$pub]}"
+    nm_log "Register this client with your OIDC issuer, put the client id it gives you into the app option"
+    nm_log "account_client_id and restart the app; then try to sign in once and read this log for the refused"
+    nm_log "sign-in, and copy its subject into the app option allowed_subjects."
+    nm_log "=================================================================================================="
+}
+
+# ---------------------------------------------------------------------------
 # public_url: origin only; https, or http on localhost / 127.0.0.1.
 # Sets NM_PUBLIC_URL, and NM_PUBLIC_URL_FALLBACK=1 when it was empty.
 # Returns 1 with NM_PUBLIC_URL_ERROR set when invalid. Prints nothing.
@@ -161,11 +239,14 @@ nm_export_app_env() {
     nm_export_if AUTH_ALLOWED_SUBJECTS "$(nm_opt_list allowed_subjects)"
     nm_export_if DEFAULT_SES_REGION "$(nm_opt default_ses_region)"
 
-    # Sign-in client: both values or neither.
+    # Sign-in client: both values or neither. The key goes into the environment
+    # as one JSON string (never argv): the option if set, else the generated file.
     client_id=$(nm_opt account_client_id)
-    client_key=$(nm_opt account_client_private_key)
-    if [[ -n $client_id && -n $client_key ]]; then
-        export ACCOUNT_CLIENT_ID="$client_id" ACCOUNT_CLIENT_PRIVATE_KEY="$client_key"
+    if [[ -n $client_id ]]; then
+        client_key=$(nm_oidc_key_json || true)
+        if [[ -n $client_key ]]; then
+            export ACCOUNT_CLIENT_ID="$client_id" ACCOUNT_CLIENT_PRIVATE_KEY="$client_key"
+        fi
     fi
 
     # AWS credentials only reach the process when live SES is switched on, so
@@ -199,22 +280,25 @@ nm_wait_for() {
 # Ordered shutdown. s6 stops every legacy service at the same moment, which
 # would take Postgres and Garage away while the runner is still draining.
 # These daemons therefore run as a child of the service script, and on the
-# stop signal wait (bounded) until the API and worker have exited first.
+# stop signal wait (bounded) until every database client has exited first.
 # ---------------------------------------------------------------------------
 
-NM_APP_STOP_WAIT=25 # seconds; must stay below S6_SERVICES_GRACETIME
+NM_APP_STOP_WAIT=${NM_APP_STOP_WAIT:-25} # seconds; must stay below S6_SERVICES_GRACETIME (tests override it)
+NM_DB_CLIENTS=(api worker signin-watch)  # everything that talks to Postgres
 
-# Services record their pid (the script execs node, so the pid is unchanged).
+# Services record their pid (the script execs, so the pid is unchanged).
 nm_record_pid() { printf '%s' "$$" >"$NM_RUN/$1.pid"; }
 
-nm_apps_running() {
+# nm_running_clients: names of the database clients that are still alive.
+nm_running_clients() {
     local name pid
-    for name in api worker; do
+    for name in "${NM_DB_CLIENTS[@]}"; do
         pid=$(cat "$NM_RUN/$name.pid" 2>/dev/null || true)
-        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then return 0; fi
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then printf '%s ' "$name"; fi
     done
-    return 1
 }
+
+nm_apps_running() { [[ -n $(nm_running_clients) ]]; }
 
 nm_stop_daemon() { # <received signal name>
     local ticks=$((NM_APP_STOP_WAIT * 5))
@@ -222,17 +306,18 @@ nm_stop_daemon() { # <received signal name>
     NM_STOP_REQUEST=$1
     # Signal before the daemon exists: nm_run_daemon notices NM_STOPPING.
     if [[ -z $NM_DAEMON_PID ]]; then return 0; fi
-    nm_log "stop requested (SIG$1): waiting for the API and worker to exit first, then sending SIG$NM_DAEMON_SIGNAL"
+    nm_log "stop requested (SIG$1): waiting for the API, worker and sign-in watcher to exit first, then sending SIG$NM_DAEMON_SIGNAL"
     while (( ticks > 0 )) && nm_apps_running; do
         sleep 0.2
         ticks=$((ticks - 1))
     done
+    if nm_apps_running; then nm_warn "still running after ${NM_APP_STOP_WAIT}s: $(nm_running_clients); sending SIG$NM_DAEMON_SIGNAL anyway"; fi
     kill -s "$NM_DAEMON_SIGNAL" "$NM_DAEMON_PID" 2>/dev/null || true
 }
 
 # nm_run_daemon <signal-to-forward> <command...>: never returns; exits with the
 # daemon's status. s6 sends TERM to the service script; the daemon is sent
-# <signal-to-forward> once the API and worker are gone.
+# <signal-to-forward> once the database clients are gone.
 nm_run_daemon() {
     local rc=0
     NM_DAEMON_SIGNAL=$1
@@ -252,3 +337,6 @@ nm_run_daemon() {
     if kill -0 "$NM_DAEMON_PID" 2>/dev/null; then wait "$NM_DAEMON_PID" || rc=$?; fi
     exit "$rc"
 }
+
+# shellcheck source=signin.sh
+source "$NM_LIB/signin.sh"

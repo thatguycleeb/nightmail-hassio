@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Prints what to register with the OIDC issuer (public key and URLs). Creates the
+# client key like the first start would if it does not exist yet. Prints no private member.
+set -euo pipefail
+# shellcheck source=../../lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+nm_cli_keygen

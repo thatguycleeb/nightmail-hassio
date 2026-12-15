@@ -67,6 +67,24 @@ check_public_url() {
     fi
 }
 
+# The sign-in client key: generated once on the first start, or taken from the
+# option (which wins and must be usable: upstream reads it only at the first
+# sign-in, so a bad one would otherwise surface much later). Public material is
+# shown while no client id is configured, so the key can be registered first.
+setup_signin_client() {
+    local why client_id
+    nm_oidc_ensure_key || die "could not create $NM_OIDC_KEY"
+    if [[ -n $(nm_opt account_client_private_key) ]]; then
+        why=$(nm_oidc_check_key) || die "the option account_client_private_key is not usable: $why. It must be one JSON object holding a P-256 private JWK: kty \"EC\", crv \"P-256\", x, y, d and a non-empty kid. Fix the option, or clear it to use the key the app generated."
+    fi
+    client_id=$(nm_opt account_client_id)
+    if [[ -n $client_id ]]; then
+        nm_log "sign-in client configured: issuer=$(nm_opt account_issuer) client_id=$client_id"
+    else
+        nm_print_registration || die "could not print the sign-in registration details"
+    fi
+}
+
 write_garage_config() {
     local rpc admin
     rpc=$(nm_secret garage_rpc_secret)
@@ -152,6 +170,7 @@ main() {
     nm_ensure_all_secrets
     check_options_values
     check_public_url
+    setup_signin_client
     write_garage_config
     check_pg_version
     init_postgres

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Usage: nightmail-signins [HOURS]   (default 24)
+# Table of recent sign-in attempts, with every issuer-supplied field sanitized.
+set -euo pipefail
+# shellcheck source=../../lib/nightmail/lib.sh
+source /usr/lib/nightmail/lib.sh
+
+nm_cli_signins "$@"
