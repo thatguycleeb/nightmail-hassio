@@ -4,7 +4,9 @@
 Offline approximation of supervisor/apps/{validate,options}.py (voluptuous is
 not needed): every schema type must match the Supervisor's RE_SCHEMA_ELEMENT,
 options and schema must list the same keys, and every default option value must
-satisfy its own schema type. Run with `python3 -I tests/check-config.py`.
+satisfy its own schema type; a list(a|b) option's default must be one of its choices. Options that
+other code depends on are pinned (PINNED below), so dropping one from `schema` or changing its choices
+is an error. Run with `python3 -I tests/check-config.py [config.yaml]`.
 """
 import re
 import sys
@@ -30,6 +32,12 @@ RE_SCHEMA_ELEMENT = re.compile(
     r")\??$"
 )
 
+# Options the shipped scripts rely on: exact schema type and default. lib.sh accepts exactly the values
+# ES256 and RS256 for account_id_token_alg (nm_resolve_id_token_alg), as upstream's z.enum does.
+PINNED = {
+    "account_id_token_alg": ("list(ES256|RS256)", "ES256"),
+}
+
 errors = []
 
 
@@ -45,7 +53,11 @@ def check_type(key, typ, value):
         errors.append(f"{key}: unknown schema type {typ!r}")
         return
     base = typ.rstrip("?")
-    if base in ("str", "password"):
+    choices = re.fullmatch(r"list\((.+)\)", base)
+    if choices:
+        # vol.In(list): the value must be exactly one of the choices
+        ok = value in choices.group(1).split("|")
+    elif base in ("str", "password"):
         ok = isinstance(value, str)
     elif base == "bool":
         ok = isinstance(value, bool)
@@ -58,10 +70,20 @@ def check_type(key, typ, value):
         errors.append(f"{key}: default {value!r} does not satisfy {typ!r}")
 
 
-config = yaml.safe_load(Path(__file__).resolve().parents[1].joinpath("nightmail/config.yaml").read_text())
+config_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "nightmail/config.yaml"
+config = yaml.safe_load(config_path.read_text())
 options, schema = config.get("options", {}), config.get("schema", {})
 if set(options) != set(schema):
     errors.append(f"options/schema key mismatch: {sorted(set(options) ^ set(schema))}")
+for key, (want_type, want_default) in PINNED.items():
+    if key not in schema:
+        errors.append(f"{key}: missing from schema (expected {want_type!r})")
+    elif schema[key] != want_type:
+        errors.append(f"{key}: schema is {schema[key]!r}, expected {want_type!r}")
+    if key not in options:
+        errors.append(f"{key}: missing from options (expected default {want_default!r})")
+    elif options[key] != want_default:
+        errors.append(f"{key}: default is {options[key]!r}, expected {want_default!r}")
 for key, typ in schema.items():
     if key in options:
         check_type(key, typ, options[key])

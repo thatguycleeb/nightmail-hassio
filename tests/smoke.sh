@@ -6,6 +6,7 @@
 #   IMAGE=... KEEP=1 tests/smoke.sh   other image tag / keep containers + data
 #   NM_SMOKE_PORT_A / NM_SMOKE_PORT_B host ports (defaults 18787 / 18788); NM_SMOKE_PREFIX container name prefix
 #
+# Needs python3 with PyYAML on the host for the tests/check-config.py checks (section 9b).
 # Fake values only. Live SES is never enabled except in one container that has
 # NO network (`--network none`) to check the env mapping and the warning.
 # Generated secrets stay inside the containers' /data volumes; values are never
@@ -71,7 +72,7 @@ cleanup() {
 write_options() { mkdir -p "$1"; printf '%s' "$2" >"$1/options.json"; }
 
 default_options() { # <public_url>
-    printf '{"public_url":"%s","account_issuer":"https://account.anoma.ly","account_client_id":"","account_client_private_key":"","account_required_acr":"","allowed_subjects":[],"enable_live_ses":false,"default_ses_region":"us-east-1","aws_access_key_id":"","aws_secret_access_key":""}' "$1"
+    printf '{"public_url":"%s","account_issuer":"https://account.anoma.ly","account_client_id":"","account_client_private_key":"","account_required_acr":"","account_id_token_alg":"ES256","allowed_subjects":[],"enable_live_ses":false,"default_ses_region":"us-east-1","aws_access_key_id":"","aws_secret_access_key":""}' "$1"
 }
 
 # run_container <name> <dir> [docker run args...]
@@ -568,7 +569,8 @@ check "(c) client id set + generated key: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_P
 check "(c) ACCOUNT_CLIENT_ID is the configured id" test "$(env_value $B ACCOUNT_CLIENT_ID)" = fake-client-id
 check "(c) ACCOUNT_CLIENT_PRIVATE_KEY equals the generated key file's JSON (sha256 of the one-line value)" test "$(dx -u "$APP_UID" $B sh -c "tr '\0' '\n' </proc/$(api_pid $B)/environ | sed -n 's/^ACCOUNT_CLIENT_PRIVATE_KEY=//p' | tr -d '\n' | sha256sum | cut -d' ' -f1")" = "$(dx $B sh -c "tr -d '\n' </data/secrets/oidc_client_key.json | sha256sum | cut -d' ' -f1")"
 BLOGS=$(docker logs $B 2>&1)
-check "(c) the log says the client is configured" test -n "$(grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id' <<<"$BLOGS")"
+check "(c) the log says the client is configured, with the default ID token algorithm (the option is absent from options.json): issuer, client_id and id_token_alg=ES256" test -n "$(grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id id_token_alg=ES256' <<<"$BLOGS")"
+check "(c) option account_id_token_alg absent + client id set: ACCOUNT_ID_TOKEN_ALG is exported once, with the value ES256 exactly" test "$(grep -cx ACCOUNT_ID_TOKEN_ALG <<<"$BNAMES")" = 1 -a "$(env_value $B ACCOUNT_ID_TOKEN_ALG)" = ES256
 # A key generated while a client id is set (file lost, or first start with the id already typed in): the Home Assistant user can
 # only see the new public key in this log, so the block is printed once, after a WARNING that says the issuer holds the old key.
 check "(c) key generated + client id set: ONE WARNING 'a NEW sign-in key was generated; the client fake-client-id registered with your issuer still holds the OLD public key' with the ways out" test "$(grep -c 'WARNING: a NEW sign-in key was generated; the client fake-client-id registered with your issuer still holds the OLD public key. Register this new public key with it, or restore the old key (backup of /data/secrets, or paste it into the option account_client_private_key)\.' <<<"$BLOGS")" = 1
@@ -718,7 +720,7 @@ E="$PFX-e"
 # shell and the option file, and is never printed. Mixed-in quotes/backslashes come from the kid, to test verbatim pass-through.
 KEYJSON=$(docker run --rm --entrypoint node "$IMAGE" /usr/lib/nightmail/oidc-key.mjs generate | jq -c '.kid = "fake \"kid\" \\ 1"')
 KEYSHA=$(printf '%s' "$KEYJSON" | sha256sum | cut -d' ' -f1)
-write_options "$WORK/e" "$(jq -nc --arg k "$KEYJSON" '{public_url:"https://example.test/",account_issuer:"https://account.anoma.ly",account_client_id:"fake-client",account_client_private_key:$k,account_required_acr:"google",allowed_subjects:["s1"],enable_live_ses:true,default_ses_region:"eu-west-1",aws_access_key_id:"AKIAFAKEFAKEFAKE0000",aws_secret_access_key:"fakefakefakefakefakefakefakefakefakefake"}')"
+write_options "$WORK/e" "$(jq -nc --arg k "$KEYJSON" '{public_url:"https://example.test/",account_issuer:"https://account.anoma.ly",account_client_id:"fake-client",account_client_private_key:$k,account_required_acr:"google",account_id_token_alg:"RS256",allowed_subjects:["s1"],enable_live_ses:true,default_ses_region:"eu-west-1",aws_access_key_id:"AKIAFAKEFAKEFAKE0000",aws_secret_access_key:"fakefakefakefakefakefakefakefakefakefake"}')"
 run_container $E "$WORK/e" --network none
 for _ in $(seq 1 120); do
     [[ $(dx $E curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready 2>/dev/null) == 200 ]] && break
@@ -734,9 +736,134 @@ check "live SES: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY exported" test "$(g
 check "live SES: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY both exported" test "$(grep -cE '^ACCOUNT_CLIENT_(ID|PRIVATE_KEY)$' <<<"$ENAMES")" = 2
 GOTSHA=$(dx -u "$APP_UID" $E sh -c "tr '\0' '\n' </proc/$(api_pid $E)/environ | sed -n 's/^ACCOUNT_CLIENT_PRIVATE_KEY=//p' | tr -d '\n' | sha256sum | cut -d' ' -f1")
 check "ACCOUNT_CLIENT_PRIVATE_KEY passed through byte-for-byte (sha256 match)" test "$GOTSHA" = "$KEYSHA"
+check "account_id_token_alg RS256 + client id: ACCOUNT_ID_TOKEN_ALG is exported once, with the value RS256 exactly (not ES256, no whitespace)" test "$(grep -cx ACCOUNT_ID_TOKEN_ALG <<<"$ENAMES")" = 1 -a "$(env_value $E ACCOUNT_ID_TOKEN_ALG)" = RS256
+check "account_id_token_alg RS256: the log line says id_token_alg=RS256 next to the issuer and client id" test -n "$(grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client id_token_alg=RS256' <<<"$ELOGS")"
 check "ACCOUNT_REQUIRED_ACR=google, DEFAULT_SES_REGION=eu-west-1, PUBLIC_URL trailing slash stripped" test "$(env_value $E ACCOUNT_REQUIRED_ACR),$(env_value $E DEFAULT_SES_REGION),$(env_value $E PUBLIC_URL)" = google,eu-west-1,https://example.test
 check "API is up with the sign-in client configured (health ready)" test "$(dx $E curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready)" = 200
 docker rm -f $E >/dev/null
+
+# ---------------------------------------------------------------------------
+section "9b. account_id_token_alg: the ID token signing algorithm the app expects from the issuer (ES256 default, or RS256)"
+# (a) tests/check-config.py knows the option, and rejects drift between options and schema (copies of config.yaml, never the real one)
+CFG="$ROOT/nightmail/config.yaml"
+CFGT="$WORK/cfgtest"
+mkdir -p "$CFGT"
+check "check-config.py accepts the shipped config.yaml (account_id_token_alg: list(ES256|RS256), default ES256)" python3 -I "$HERE/check-config.py" "$CFG"
+grep -v '^  account_id_token_alg: "list(' "$CFG" >"$CFGT/no-schema.yaml"
+grep -v '^  account_id_token_alg: "ES256"' "$CFG" >"$CFGT/no-option.yaml"
+sed 's/"list(ES256|RS256)"/"list(ES256|PS256)"/' "$CFG" >"$CFGT/other-choices.yaml"
+sed 's/^  account_id_token_alg: "ES256"/  account_id_token_alg: "HS256"/' "$CFG" >"$CFGT/bad-default.yaml"
+cfg_rejects() { # <label> <config copy> <message fixed string>
+    local out rc
+    out=$(python3 -I "$HERE/check-config.py" "$2" 2>&1); rc=$?
+    check "check-config.py rejects $1 (exit 1, and says: $3)" test "$rc" = 1 -a -n "$(grep -F -- "$3" <<<"$out")"
+}
+cfg_rejects "a config where the option is missing from schema" "$CFGT/no-schema.yaml" 'account_id_token_alg: missing from schema'
+cfg_rejects "a config where the option is missing from options" "$CFGT/no-option.yaml" 'account_id_token_alg: missing from options'
+cfg_rejects "a config with other choices (list(ES256|PS256))" "$CFGT/other-choices.yaml" "account_id_token_alg: schema is 'list(ES256|PS256)'"
+cfg_rejects "a default that is not one of the choices (HS256)" "$CFGT/bad-default.yaml" "account_id_token_alg: default 'HS256' does not satisfy 'list(ES256|RS256)'"
+rm -f "$CFGT/no-schema.yaml" "$CFGT/no-option.yaml" "$CFGT/other-choices.yaml" "$CFGT/bad-default.yaml"
+rmdir "$CFGT" 2>/dev/null
+
+# (b) the resolver, case by case (scratch container, no start): one options document per line, "<rc> <value>" per case.
+# Only exactly ES256 / RS256 pass; unset, null and "" mean ES256; nothing is trimmed or case-folded.
+ALG_CASES=(
+    '{}|0 ES256'
+    '{"account_id_token_alg":null}|0 ES256'
+    '{"account_id_token_alg":""}|0 ES256'
+    '{"account_id_token_alg":"ES256"}|0 ES256'
+    '{"account_id_token_alg":"RS256"}|0 RS256'
+    '{"account_id_token_alg":"HS256"}|1 '
+    '{"account_id_token_alg":"rs256"}|1 '
+    '{"account_id_token_alg":"es256"}|1 '
+    '{"account_id_token_alg":"ES384"}|1 '
+    '{"account_id_token_alg":" ES256"}|1 '
+    '{"account_id_token_alg":"RS256 "}|1 '
+    '{"account_id_token_alg":"ES256\n"}|1 '
+    '{"account_id_token_alg":"ES256 RS256"}|1 '
+    '{"account_id_token_alg":"ES256,RS256"}|1 '
+    '{"account_id_token_alg":"   "}|1 '
+    '{"account_id_token_alg":256}|1 '
+    '{"account_id_token_alg":false}|1 '
+    '{"account_id_token_alg":["ES256"]}|1 '
+)
+ALG_GOT=$(for row in "${ALG_CASES[@]}"; do printf '%s\n' "${row%%|*}"; done | docker run --rm -i --network none --entrypoint bash "$IMAGE" -c 'while IFS= read -r line; do printf "%s" "$line" >/tmp/o.json; NM_OPTIONS=/tmp/o.json bash -c "source /usr/lib/nightmail/lib.sh; nm_resolve_id_token_alg; echo \"\$? \$NM_ID_TOKEN_ALG\""; done')
+ALG_WANT=$(for row in "${ALG_CASES[@]}"; do printf '%s\n' "${row#*|}"; done)
+check "resolver: ${#ALG_CASES[@]} options documents (missing/null/empty/ES256/RS256 accepted; HS256, rs256, es256, ES384, leading or trailing space, trailing newline, two values, whitespace only, number, boolean, list rejected) give exactly the expected result" test "$ALG_GOT" = "$ALG_WANT"
+info "resolver results: $(tr '\n' ';' <<<"$ALG_GOT")"
+
+# (c) what the API/worker environment gets (scratch container, nm_export_app_env itself, fake secrets in the container's own filesystem).
+# The throwaway key goes in on stdin and is never printed; only the names and the algorithm value are.
+export_probe() { # <options json>: last line = "rc=.. id=.. key=set|unset alg=.."
+    docker run --rm -i --network none --entrypoint bash "$IMAGE" -c '
+        mkdir -p /data/secrets && for f in root_secret pg_password s3_key_id s3_secret; do echo "fake-$f" >/data/secrets/$f; done
+        cat >/tmp/o.json
+        NM_OPTIONS=/tmp/o.json
+        source /usr/lib/nightmail/lib.sh
+        nm_export_app_env 2>&1; rc=$?
+        echo "rc=$rc id=${ACCOUNT_CLIENT_ID-unset} key=$([ -n "${ACCOUNT_CLIENT_PRIVATE_KEY+x}" ] && echo set || echo unset) alg=${ACCOUNT_ID_TOKEN_ALG-unset}"' <<<"$1"
+}
+EXPORT_BASE=$(default_options https://a.example)
+expect_export() { # <label> <expected last line> <jq filter on the default options>
+    local out
+    out=$(export_probe "$(jq -c --arg k "$GOODKEY" "$3" <<<"$EXPORT_BASE")")
+    check "$1 -> $2" test "$(tail -n 1 <<<"$out")" = "$2"
+}
+expect_export "client id set, NO usable key anywhere, RS256: neither the client nor the algorithm is exported" "rc=0 id=unset key=unset alg=unset" '.account_client_id="c1" | .account_id_token_alg="RS256"'
+expect_export "client id EMPTY, a key in the option, RS256: nothing is exported" "rc=0 id=unset key=unset alg=unset" '.account_client_id="" | .account_client_private_key=$k | .account_id_token_alg="RS256"'
+expect_export "client id EMPTY, a key in the option, ES256: nothing is exported" "rc=0 id=unset key=unset alg=unset" '.account_client_id="" | .account_client_private_key=$k | .account_id_token_alg="ES256"'
+expect_export "client id set + key + RS256" "rc=0 id=c1 key=set alg=RS256" '.account_client_id="c1" | .account_client_private_key=$k | .account_id_token_alg="RS256"'
+expect_export "client id set + key + ES256" "rc=0 id=c1 key=set alg=ES256" '.account_client_id="c1" | .account_client_private_key=$k | .account_id_token_alg="ES256"'
+expect_export "client id set + key + option absent" "rc=0 id=c1 key=set alg=ES256" '.account_client_id="c1" | .account_client_private_key=$k | del(.account_id_token_alg)'
+expect_export "client id set + key + option empty" "rc=0 id=c1 key=set alg=ES256" '.account_client_id="c1" | .account_client_private_key=$k | .account_id_token_alg=""'
+expect_export "client id set + key + option null" "rc=0 id=c1 key=set alg=ES256" '.account_client_id="c1" | .account_client_private_key=$k | .account_id_token_alg=null'
+EXPORT_BAD=$(export_probe "$(jq -c --arg k "$GOODKEY" '.account_client_id="c1" | .account_client_private_key=$k | .account_id_token_alg="HS256"' <<<"$EXPORT_BASE")")
+check "client id set + key + HS256 (hand-edited options): nm_export_app_env fails (rc=1), exports no client variable and no algorithm, and names the option and the allowed values" test "$(tail -n 1 <<<"$EXPORT_BAD")" = "rc=1 id=unset key=unset alg=unset" -a -n "$(grep -F "ERROR: account_id_token_alg 'HS256' is not valid. It must be exactly ES256 or RS256" <<<"$EXPORT_BAD")"
+check "the probe never printed the throwaway key (its d member is absent from the probe output)" test -z "$(grep -F "$(jq -r .d <<<"$GOODKEY")" <<<"$EXPORT_BAD")"
+
+# (d) any other value halts init: exit 1, one clear line naming the option and the allowed values, no stack trace, nothing started
+C="$PFX-c"
+expect_alg_halt() { # <label> <jq filter that sets the option> <the value as the error shows it>
+    local code logs
+    write_options "$WORK/c" "$(default_options https://a.example | jq -c "$2")"
+    run_container $C "$WORK/c"
+    code=$(timeout 90 docker wait $C 2>/dev/null)
+    logs=$(docker logs $C 2>&1)
+    check "$1: init halts with exit code 1 (exit ${code:-none})" test "$code" = 1
+    check "$1: the error names the option, the value and the allowed values (account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256)" test -n "$(grep -F "[nightmail] ERROR: account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else)" <<<"$logs")"
+    check "$1: no stack trace and no shell error text in the log" test -z "$(grep -E 'line [0-9]+:|Traceback|^[[:space:]]+at .*:[0-9]+:[0-9]+|unbound variable|command not found' <<<"$logs")"
+    check "$1: nothing else started (no Postgres, API or worker; no /data/postgres)" test -z "$(grep -E 'starting PostgreSQL|api: starting|worker: starting' <<<"$logs")" -a "$(in_data c 'ls -d /d/postgres 2>/dev/null | wc -l')" = 0
+    docker rm -f $C >/dev/null
+    in_data c 'rm -rf /d/* /d/.[!.]*'
+}
+expect_alg_halt "(l1) HS256" '.account_id_token_alg="HS256"' HS256
+expect_alg_halt "(l2) rs256 (lower case)" '.account_id_token_alg="rs256"' rs256
+expect_alg_halt "(l3) ES384" '.account_id_token_alg="ES384"' ES384
+expect_alg_halt "(l4) ' ES256' (leading space)" '.account_id_token_alg=" ES256"' ' ES256'
+expect_alg_halt "(l5) 'ES256 RS256' (two values)" '.account_id_token_alg="ES256 RS256"' 'ES256 RS256'
+expect_alg_halt "(l6) 'ES256' plus a newline" '.account_id_token_alg="ES256\n"' 'ES256?'
+expect_alg_halt "(l7) the number 256" '.account_id_token_alg=256' 256
+
+# (e) RS256 with the client id still EMPTY: a real start. The block (the same one init prints) states RS256 and the RS256 sentence,
+# nothing is exported to the API, and nightmail-keygen agrees; an invalid value makes nightmail-keygen fail without printing a block.
+write_options "$WORK/c" "$(default_options https://a.example | jq -c '.account_id_token_alg="RS256"')"
+run_container $C "$WORK/c"
+check "(m) RS256, client id empty: the app starts" ready_inside $C 120
+MLOGS=$(docker logs $C 2>&1)
+check "(m) the registration block is printed once, with the line 'ID token signing alg . RS256' (and no other ID token line)" test "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$MLOGS")" = 1 -a "$(grep -cF 'ID token signing alg . RS256' <<<"$MLOGS")" = 1 -a "$(grep -c 'ID token signing alg \.' <<<"$MLOGS")" = 1
+check "(m) the RS256 sentence: this app expects ID tokens signed with RS256: make sure your issuer signs this client's ID tokens with RS256; most Keycloak/Authentik setups do by default" hasf "(this app expects ID tokens signed with RS256: make sure your issuer signs this client's ID tokens with RS256; most Keycloak/Authentik setups do by default)" "$MLOGS"
+check "(m) the ES256 sentence (offering RS256 as the option) is NOT printed" test -z "$(grep -F -e 'signs ID tokens with RS256 by default' -e 'set the app option account_id_token_alg to RS256' <<<"$MLOGS")"
+check "(m) the client authentication line still says private_key_jwt, signing algorithm ES256 (the option changes only the expected ID token algorithm)" hasf 'Token endpoint auth .. private_key_jwt, signing algorithm ES256' "$MLOGS"
+check "(m) the public JWK printed with the RS256 block is still the ES256 P-256 key (alg ES256)" test "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$MLOGS" | jq -r '[.alg, .crv] | join(" ")')" = "ES256 P-256"
+check "(m) API env is readable (sanity for the next check)" env_sanity $C
+check "(m) client id empty + RS256: ACCOUNT_ID_TOKEN_ALG, ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY are all absent from the API env" test -z "$(env_names $C | grep -E '^ACCOUNT_(CLIENT_ID|CLIENT_PRIVATE_KEY|ID_TOKEN_ALG)$')"
+MKG=$(dx -u root $C nightmail-keygen 2>&1); MKGRC=$?
+check "(m) nightmail-keygen prints the RS256 line and the RS256 sentence, not the ES256 sentence (exit $MKGRC)" test "$MKGRC" = 0 -a "$(grep -cF 'ID token signing alg . RS256' <<<"$MKG")" = 1 -a "$(grep -cF 'this app expects ID tokens signed with RS256' <<<"$MKG")" = 1 -a -z "$(grep -F 'set the app option account_id_token_alg to RS256' <<<"$MKG")"
+write_options "$WORK/c" "$(default_options https://a.example | jq -c '.account_id_token_alg="rs256"')"
+MKGBAD=$(dx -u root $C nightmail-keygen 2>&1); MKGBADRC=$?
+check "(m) nightmail-keygen with the invalid value 'rs256': exit 1, the clear error, and no registration block" test "$MKGBADRC" = 1 -a -n "$(grep -F "ERROR: account_id_token_alg 'rs256' is not valid. It must be exactly ES256 or RS256" <<<"$MKGBAD")" -a -z "$(grep -F 'SIGN-IN SETUP' <<<"$MKGBAD")"
+docker rm -f $C >/dev/null
+in_data c 'rm -rf /d/* /d/.[!.]*'
 
 # ---------------------------------------------------------------------------
 section "17. sign-in client key, registration block, nightmail-keygen (container A: client id empty, public_url http://127.0.0.1:$APORT)"
@@ -755,6 +882,7 @@ check "client id empty: a generated key prints the block as before, and NO 'new 
 for want in 'Client type .......... confidential' 'private_key_jwt, signing algorithm ES256' 'PKCE ................. S256' 'Scopes ............... openid profile email' 'code / authorization_code' 'put the client id it gives you into the app option' '"keys":[' 'ID token signing alg . ES256' "signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer"; do
     check "block mentions: $want" hasf "$want" "$ALOGS"
 done
+check "block (alg ES256): the sentence offers the app option as the other way out: 'if your issuer signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer, or set the app option account_id_token_alg to RS256', and the RS256 sentence is not printed" test "$(grep -cF "(if your issuer signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer, or set the app option account_id_token_alg to RS256)" <<<"$ALOGS")" = 3 -a -z "$(grep -F 'this app expects ID tokens signed with RS256' <<<"$ALOGS")"
 check "block: with a configured public_url there is no 'public_url is not set' fallback note" test -z "$(grep -F 'NOTE: public_url is not set' <<<"$ALOGS")"
 check "block: the public JWK has kty crv x y kid alg use and no d" test "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$ALOGS" | tail -1 | jq -c 'keys | sort')" = '["alg","crv","kid","kty","use","x","y"]'
 RT=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
@@ -771,6 +899,7 @@ check "nightmail-keygen output has no private member (no \"d\" member, no d valu
 check "nightmail-keygen is read-only when the key exists (key file unchanged)" test "$(dx $A sha256sum $KEYFILE)" = "$KEY_SUM_BEFORE"
 check "nightmail-keygen and nightmail-signins: mode 755, owned by root" test "$(dx $A stat -c '%a %U' /usr/local/bin/nightmail-keygen /usr/local/bin/nightmail-signins | sort -u)" = "755 root"
 check "API env is readable (sanity for the next check)" env_sanity $A
+check "client id empty (option ES256 given): ACCOUNT_ID_TOKEN_ALG is NOT in the API env either (the algorithm only travels with the client)" test -z "$(env_names $A | grep -x ACCOUNT_ID_TOKEN_ALG)"
 check "client id empty: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY are NOT in the API env" test -z "$(env_names $A | grep -E '^ACCOUNT_CLIENT_(ID|PRIVATE_KEY)$')"
 dx $A rm -f /dev/shm/dpat /dev/shm/xpat
 # keygen creates the key like init if it is missing (a scratch container without a start)
@@ -1008,7 +1137,8 @@ make_trace_shims "$WORK/shims-trace"
 mkdir -p "$WORK/f/postgres" "$WORK/f/postgres.initdb"
 echo 17 >"$WORK/f/postgres.initdb/PG_VERSION"
 echo junk >"$WORK/f/postgres.initdb/leftover.txt"
-write_options "$WORK/f" "$(default_options http://127.0.0.1:8787)"
+# A client id and RS256 are set, so this traced start exports the key and the algorithm to the API: neither may reach any argv.
+write_options "$WORK/f" "$(default_options http://127.0.0.1:8787 | jq -c '.account_client_id="fake-trace-client" | .account_id_token_alg="RS256"')"
 run_traced $F "$WORK/f"
 check "app becomes ready from that state" ready_inside $F 120
 SENT="nm-sentinel-$RANDOM$RANDOM"
@@ -1045,6 +1175,11 @@ tcheck "first start" 0 "$SENT" "signin-watch polling as the app role over loopba
 tcheck "first start" 0 "$SENT" "jq (options)" '^jq '
 check "positive control: $CONTROL_RECORDS sentinel records (psql, wrapper+psql, wrapper+garage) were traced (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = "$CONTROL_RECORDS"
 check "first start (initdb, role, key import, migrate): no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
+
+check "the traced start exports the sign-in client to the API (ACCOUNT_CLIENT_ID=fake-trace-client, ACCOUNT_ID_TOKEN_ALG=RS256), so the argv checks cover that path" test "$(env_value $F ACCOUNT_CLIENT_ID)" = fake-trace-client -a "$(env_value $F ACCOUNT_ID_TOKEN_ALG)" = RS256
+check "no traced argv names ACCOUNT_ID_TOKEN_ALG or carries the value RS256: the algorithm moves through the process environment only" test "$(trace_count $F 0 "$SENT" 'ACCOUNT_ID_TOKEN_ALG|RS256')" = 0
+docker exec -e "PATH=/nm-shims:$IMAGE_PATH" $F jq -n '"RS256 positive control"' >/dev/null
+check "positive control: the same pattern counts a traced jq whose argv carries RS256 (1)" test "$(trace_count $F 0 "$SENT" 'ACCOUNT_ID_TOKEN_ALG|RS256')" = 1
 
 FLOGS=$(docker logs $F 2>&1)
 check "a new cluster was initialised" has 'initialising a new PostgreSQL cluster' "$FLOGS"
