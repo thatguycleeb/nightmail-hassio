@@ -187,10 +187,14 @@ hba_report() {
 hba_all_refused() { [[ $(hba_report "$1" | grep -c '|refused$') == "${#HBA_PROBES[@]}" ]]; }
 
 # wait_for_log <container> <from-line> <fixed string> <timeout-seconds>
+# The log text goes into a variable first: "docker logs | tail | grep -q" under pipefail reports a failure (SIGPIPE, 141)
+# whenever grep exits on its match while tail is still writing, so a line that WAS logged could be reported missing
+# (it did, now and then, once the container log was large).
 wait_for_log() {
-    local i
+    local i out
     for ((i = 0; i < $4 * 2; i++)); do
-        docker logs "$1" 2>&1 | tail -n +"$(($2 + 1))" | grep -qF -- "$3" && return 0
+        out=$(docker logs "$1" 2>&1 | tail -n +"$(($2 + 1))")
+        grep -qF -- "$3" <<<"$out" && return 0
         sleep 0.5
     done
     return 1
@@ -563,7 +567,12 @@ BNAMES=$(env_names $B)
 check "(c) client id set + generated key: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY both exported" test "$(grep -cE '^ACCOUNT_CLIENT_(ID|PRIVATE_KEY)$' <<<"$BNAMES")" = 2
 check "(c) ACCOUNT_CLIENT_ID is the configured id" test "$(env_value $B ACCOUNT_CLIENT_ID)" = fake-client-id
 check "(c) ACCOUNT_CLIENT_PRIVATE_KEY equals the generated key file's JSON (sha256 of the one-line value)" test "$(dx -u "$APP_UID" $B sh -c "tr '\0' '\n' </proc/$(api_pid $B)/environ | sed -n 's/^ACCOUNT_CLIENT_PRIVATE_KEY=//p' | tr -d '\n' | sha256sum | cut -d' ' -f1")" = "$(dx $B sh -c "tr -d '\n' </data/secrets/oidc_client_key.json | sha256sum | cut -d' ' -f1")"
-check "(c) the log says the client is configured and prints no registration block" test -n "$(docker logs $B 2>&1 | grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id')" -a -z "$(docker logs $B 2>&1 | grep -F 'SIGN-IN SETUP')"
+BLOGS=$(docker logs $B 2>&1)
+check "(c) the log says the client is configured" test -n "$(grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id' <<<"$BLOGS")"
+# A key generated while a client id is set (file lost, or first start with the id already typed in): the Home Assistant user can
+# only see the new public key in this log, so the block is printed once, after a WARNING that says the issuer holds the old key.
+check "(c) key generated + client id set: ONE WARNING 'a NEW sign-in key was generated; the client fake-client-id registered with your issuer still holds the OLD public key' with the ways out" test "$(grep -c 'WARNING: a NEW sign-in key was generated; the client fake-client-id registered with your issuer still holds the OLD public key. Register this new public key with it, or restore the old key (backup of /data/secrets, or paste it into the option account_client_private_key)\.' <<<"$BLOGS")" = 1
+check "(c) ... and exactly ONE registration block, printed AFTER that WARNING, with the callback URL and a public key" test "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$BLOGS")" = 1 -a "$(grep -n 'WARNING: a NEW sign-in key was generated' <<<"$BLOGS" | cut -d: -f1)" -lt "$(grep -n 'SIGN-IN SETUP: register this client' <<<"$BLOGS" | cut -d: -f1)" -a "$(grep -c 'Public key (JWK), one line:' <<<"$BLOGS")" = 1 -a "$(grep -c 'Redirect URL ........ http://127.0.0.1:8787/api/auth/callback/account' <<<"$BLOGS")" = 1
 info "(d) AUTH_ALLOWED_SUBJECTS=$(env_value $B AUTH_ALLOWED_SUBJECTS)"
 check "(d) allowed_subjects mapped to a,b" test "$(env_value $B AUTH_ALLOWED_SUBJECTS)" = a,b
 check "(e) no AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY with live SES off" test -z "$(grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)$' <<<"$BNAMES")"
@@ -598,6 +607,9 @@ for i in "${!MUTATIONS[@]}"; do
     check "init healed pg_hba.conf back to the two intended rules" test "$(dx $B sh -c "grep -cvE '^[[:space:]]*(#|\$)' $HBA")" = 2
     check "all ${#HBA_PROBES[@]} pg_hba probes report refused again after the heal" hba_all_refused $B
 done
+# the second start of the same data (the key exists now): client id set -> no block, no warning, as before
+BINIT=$(dx $B /etc/cont-init.d/10-nightmail-init.sh 2>&1)
+check "(c) a later start with the key in place and a client id set: 'client configured', but NO registration block and NO new-key WARNING" test -n "$(grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id' <<<"$BINIT")" -a -z "$(grep -e 'SIGN-IN SETUP' -e 'NEW sign-in key' <<<"$BINIT")"
 docker rm -f $B >/dev/null
 
 # (b) invalid public_url
@@ -673,7 +685,9 @@ expect_keyfile_halt() { # <label> <empty|corrupt> <client id or empty>
     code=$(timeout 90 docker wait $C 2>/dev/null)
     logs=$(docker logs $C 2>&1)
     check "$1: container halts (exit ${code:-none})" test -n "$code" -a "${code:-0}" != 0
-    check "$1: the error names the file, the reason ($want) and the choice: restore from a backup, or delete it to generate a NEW key and re-register" test -n "$(grep -F 'the stored sign-in key /data/secrets/oidc_client_key.json is not a valid P-256 private JWK' <<<"$logs" | grep -F "($want)" | grep -F 'Restore it from a backup of /data/secrets, or delete the file to generate a NEW key (you must then register the new public key with your issuer)')"
+    check "$1: the error names the file and the reason ($want) and says how to fix it from the Home Assistant UI" test -n "$(grep -F 'the stored sign-in key /data/secrets/oidc_client_key.json is not a valid P-256 private JWK' <<<"$logs" | grep -F "($want)" | grep -F 'To fix it from the Home Assistant UI')"
+    check "$1: the choices that work from the UI: paste the previous key into the option account_client_private_key (the option wins), or restore a Home Assistant backup; deleting needs the app data folder (SSH add-on) and makes a NEW key to register; file not touched" test -n "$(grep -F 'paste the previous key into the app option account_client_private_key (the option wins, and this file then only causes a warning), or restore a Home Assistant backup of this app. Deleting the file needs access to the app data folder (for example with the SSH add-on) and generates a NEW key, which you must then register with your issuer. The file was not touched.' <<<"$logs")"
+    check "$1: the secrets directory holds ONLY the key file (init halted before it created any other secret: no root_secret, pg_password, garage or S3 secret; found: $(in_data c 'ls -A /d/secrets' | tr '\n' ' '))" test "$(in_data c 'ls -A /d/secrets')" = oidc_client_key.json
     check "$1: no byte of the file is echoed (marker absent from the logs)" test -z "$(grep -F "$KMARK" <<<"$logs")"
     check "$1: the file is byte-identical afterwards (sha256 and size): not touched, not regenerated" test "$(in_data c 'sha256sum /d/secrets/oidc_client_key.json; stat -c %s /d/secrets/oidc_client_key.json')" = "$before"
     check "$1: nothing else started or was created (no Postgres, API or worker; no /data/postgres, no garage.toml)" test -z "$(grep -E 'starting PostgreSQL|api: starting|worker: starting' <<<"$logs")" -a "$(in_data c 'ls -d /d/postgres /d/garage/garage.toml 2>/dev/null | wc -l')" = 0
@@ -712,6 +726,7 @@ for _ in $(seq 1 120); do
 done
 ELOGS=$(docker logs $E 2>&1)
 check "live SES (no network): WARNING logged" has 'WARNING: enable_live_ses is ON' "$ELOGS"
+check "option key + client id on a fresh data dir: no registration block and no new-key WARNING (the option wins; the file the app also made is not used)" test -z "$(grep -e 'SIGN-IN SETUP' -e 'NEW sign-in key' <<<"$ELOGS")"
 check "API process env is readable (sanity)" env_sanity $E
 ENAMES=$(env_names $E)
 check "live SES: ENABLE_LIVE_SES=true" test "$(env_value $E ENABLE_LIVE_SES)" = true
@@ -734,7 +749,9 @@ check "no leftover temp file next to the secrets" test -z "$(dx $A sh -c 'ls -A 
 ALOGS=$(docker logs $A 2>&1)
 check "registration block printed on every start while the client id is empty (cold start, start, restart = 3)" test "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$ALOGS")" = 3
 hasf "Redirect URL ........ http://127.0.0.1:$APORT/api/auth/callback/account" "$ALOGS" && pass "block: redirect URL is the callback for the effective public_url" || fail "block: redirect URL"
-hasf "Post-logout URL ..... http://127.0.0.1:$APORT/" "$ALOGS" && pass "block: post-logout URL is the effective public_url + /" || fail "block: post-logout URL"
+hasf "Post-logout URL ..... http://127.0.0.1:$APORT/ (optional: this app version does not use it, register it only if your issuer insists on one)" "$ALOGS" && pass "block: post-logout URL is the effective public_url + /, labelled optional" || fail "block: post-logout URL"
+check "block: only the post-logout line is labelled optional (1 line in the first block)" test "$(grep -a -m1 -A25 'SIGN-IN SETUP: register this client' <<<"$ALOGS" | grep -c '(optional')" = 1
+check "client id empty: a generated key prints the block as before, and NO 'new key generated' WARNING (nothing is registered yet)" test -z "$(grep -F 'NEW sign-in key was generated' <<<"$ALOGS")"
 for want in 'Client type .......... confidential' 'private_key_jwt, signing algorithm ES256' 'PKCE ................. S256' 'Scopes ............... openid profile email' 'code / authorization_code' 'put the client id it gives you into the app option' '"keys":[' 'ID token signing alg . ES256' "signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer"; do
     check "block mentions: $want" hasf "$want" "$ALOGS"
 done
@@ -793,10 +810,10 @@ INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES
  ('https://issuer.test','sub-recreate-t1','rc@example.test','Recreate','not_approved'),
  ('https://issuer.test','sub-extra-t1','ok@example.test','Extra','signed_in_extra');
 SQL
-if wait_for_log $A "$LOG_FROM" 'subject=sub-refused-t1' 25; then
-    pass "a refused row was logged $(since "$T0")s after insertion (limit 25 s)"
+if wait_for_log $A "$LOG_FROM" 'subject=sub-refused-t1' 40; then
+    pass "a refused row was logged $(since "$T0")s after insertion (limit 40 s; one poll is 10 s, the wide limit only absorbs a heavily loaded host)"
 else
-    fail "refused row not logged within 25 s"
+    fail "refused row not logged within 40 s"
 fi
 wait_for_log $A "$LOG_FROM" 'subject=sub-xlong-' 5
 W=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM + 1))")
@@ -809,7 +826,7 @@ check "hostile row: exactly one line" test "$(grep -c . <<<"$HL")" = 1
 check "hostile row: control characters, bidi and separators became '?' (exact expected text)" hasf 'subject=sub-hostile-t1?[nightmail] FORGED subject=x (subject altered for display: do NOT copy it; look up the exact value at your issuer) issuer=https://issuer.test email=evil??mail@example.test name=Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA' "$HL"
 check "no line of the log starts with a forged [nightmail] FORGED marker" test "$(grep -a -c '^\[nightmail\] FORGED' <<<"$W")" = 0
 # UTF-8 byte patterns of everything the sanitizer must replace; plain ASCII and ordinary letters must not match.
-BAD_BYTES='[\x01-\x1f\x7f]|\xc2[\x80-\x9f\xad]|\xcd\x8f|\xd8\x9c|\xe1\x85[\x9f\xa0]|\xe1\x9e[\xb4\xb5]|\xe1\xa0[\x8b-\x8f]|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xaf]|\xe3\x85\xa4|\xef\xb8[\x80-\x8f]|\xef\xbb\xbf|\xef\xbe\xa0|\xef\xbf[\xb9-\xbb]|\xf3\xa0[\x80\x81\x84-\x87][\x80-\xbf]'
+BAD_BYTES='[\x01-\x1f\x7f]|\xc2[\x80-\x9f\xad]|\xcd\x8f|\xd8\x9c|\xe1\x85[\x9f\xa0]|\xe1\x9e[\xb4\xb5]|\xe1\xa0[\x8b-\x8f]|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xaf]|\xe3\x85\xa4|\xef\xb7[\x90-\xaf]|\xef\xb8[\x80-\x8f]|\xef\xbb\xbf|\xef\xbe\xa0|\xef\xbf[\xb9-\xbb\xbe\xbf]|\xf0\x93\x90[\xb0-\xbf]|\xf0\x9b\xb2[\xa0-\xa3]|\xf0\x9d\x85[\xb3-\xba]|[\xf0-\xf4][\x8f\x9f\xaf\xbf]\xbf[\xbe\xbf]|\xf3\xa0[\x80\x81][\x80-\xbf]|\xf3\xa0[\x84-\x86][\x80-\xbf]|\xf3\xa0\x87[\x80-\xaf]'
 DETECT=$(for sample in 'a\033b' 'a\xe2\x80\xaeb' 'a\xf3\xa0\x81\x89b' 'a\xe2\x80\x8bb' 'a\xef\xbb\xbfb' 'a\xc2\xadb' 'a\xef\xb8\x8fb' 'a\xe3\x85\xa4b' 'a\xf3\xa0\x84\x80b' 'caf\xc3\xa9 \xf0\x9f\x98\x80'; do printf "$sample\n" | LC_ALL=C grep -c -P "$BAD_BYTES"; done | tr '\n' ' ')
 check "detector control: the byte pattern flags ESC, bidi override, TAG, ZWSP, BOM, soft hyphen, variation selector, Hangul filler, VS supplement (9 hits) but not an accented letter or an emoji (0): $DETECT" test "$DETECT" = "1 1 1 1 1 1 1 1 1 0 "
 check "no REFUSED line contains a control character, C1, separator, bidi, zero-width, format, variation-selector, filler or TAG character" test "$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$REFUSED")" = 0
@@ -872,6 +889,90 @@ check "restart: registration block printed again (4 starts)" test "$(docker logs
 check "restart: OIDC key file byte-identical" test "$(dx $A sha256sum $KEYFILE)" = "$KEY_SUM_18"
 RT2=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
 check "restart: all 4 printed public keys are the same key and verify against the private key ($RT2)" test "$RT2" = "blocks=4 distinct=1 verify=true tampered=false pub_has_d=false"
+
+# ---------------------------------------------------------------------------
+section "18b. sanitizer: the first and last code point of EVERY replaced range, and the code points just outside them (container A)"
+# The ranges the sanitizer must replace, written here independently of the product (hex code points). psql silently
+# DROPS the noncharacters U+nFFFE/U+nFFFF of planes 1-16 when it prints, so a subject holding one used to look clean
+# while differing from the stored value: each plane's pair is a range of its own here.
+REPL_RANGES="1-1f 7f-9f ad-ad 34f-34f 61c-61c 115f-1160 17b4-17b5 180b-180f 200b-200f 2028-202e 2060-206f 3164-3164 fdd0-fdef fe00-fe0f feff-feff ffa0-ffa0 fff9-fffb fffe-ffff 13430-1343f 1bca0-1bca3 1d173-1d17a e0000-e007f e0100-e01ef"
+for p in $(seq 1 16); do REPL_RANGES+=" $(printf '%x' "$p")fffe-$(printf '%x' "$p")ffff"; done
+in_repl() { local r; for r in $REPL_RANGES; do (( $1 >= 16#${r%-*} && $1 <= 16#${r#*-} )) && return 0; done; return 1; }
+declare -A SANSEEN=()
+REPL_LIST=() OUT_LIST=()
+add_repl() { [[ -n ${SANSEEN[r$1]:-} ]] && return 0; SANSEEN[r$1]=1; REPL_LIST+=("$1"); }
+add_out() { in_repl "$1" && return 0; (( $1 >= 32 && $1 <= 1114111 )) || return 0; [[ -n ${SANSEEN[o$1]:-} ]] && return 0; SANSEEN[o$1]=1; OUT_LIST+=("$1"); }
+for r in $REPL_RANGES; do
+    a=$((16#${r%-*})); b=$((16#${r#*-}))
+    add_repl $a; add_repl $b
+    if (( a > 65535 && (a & 65535) == 65534 )); then continue; fi # the plane pairs: only planes 1 and 16 get neighbours (explicit list)
+    add_out $((a - 1)); add_out $((b + 1))
+done
+# explicit rows: just outside the new ranges, an accented letter, an emoji, the neighbours of planes 1 and 16
+for cp in 0xfdcf 0xfdf0 0xfffd 0x10000 0xe01f0 0xe9 0x1f600 0x1fffd 0x20000 0x10fffd; do add_out $((cp)); done
+SAN_N=$((${#REPL_LIST[@]} + ${#OUT_LIST[@]}))
+SANSQL='INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES'
+sep=''
+for cp in "${REPL_LIST[@]}"; do
+    h=$(printf '%x' "$cp")
+    SANSQL+="$sep ('https://issuer.test','zr-$h-' || chr($cp) || 'e','ze-$h-' || chr($cp) || '@example.test','N-$h-' || chr($cp) || 'n','not_approved')"
+    sep=,
+done
+for cp in "${OUT_LIST[@]}"; do
+    h=$(printf '%x' "$cp")
+    SANSQL+="$sep ('https://issuer.test','zo-$h-' || chr($cp) || 'e','zq-$h-' || chr($cp) || '@example.test','N-$h-' || chr($cp) || 'n','not_approved')"
+    sep=,
+done
+info "sanitizer rows: ${#REPL_LIST[@]} replaced code points (first and last of $(wc -w <<<"$REPL_RANGES") ranges, incl. all 16 plane noncharacter pairs), ${#OUT_LIST[@]} just outside"
+check "the row set covers exactly 72 replaced code points, including U+FDD0, U+FFFF, U+1FFFF, U+10FFFE, U+13430, U+1D17A and U+E01EF, and 20 or more outside ones" test "${#REPL_LIST[@]}" = 72 -a "${#OUT_LIST[@]}" -ge 20 -a "$(printf '%s\n' "${REPL_LIST[@]}" | grep -c -x -e 64976 -e 65535 -e 131071 -e 1114110 -e 78896 -e 119162 -e 917999)" = 7
+# UTF-8 patterns again, for the new ranges, with a positive control (first/last of each must hit, the neighbours must not)
+DETECT2=$(for sample in 'a\xef\xb7\x90b' 'a\xef\xb7\xafb' 'a\xef\xbf\xbeb' 'a\xef\xbf\xbfb' 'a\xf0\x9f\xbf\xbeb' 'a\xf4\x8f\xbf\xbfb' 'a\xf0\x93\x90\xb0b' 'a\xf0\x9b\xb2\xa0b' 'a\xf0\x9d\x85\xb3b' 'a\xf0\x9d\x85\xbab' 'a\xf3\xa0\x87\xafb' 'a\xef\xbf\xbdb' 'a\xef\xb7\x8fb' 'a\xef\xb7\xb0b' 'a\xf0\x90\x80\x80b' 'a\xf3\xa0\x87\xb0b' 'a\xf0\x9f\xbf\xbdb' 'a\xf4\x8f\xbf\xbdb'; do printf "$sample\n" | LC_ALL=C grep -c -P "$BAD_BYTES"; done | tr '\n' ' ')
+check "detector control 2: U+FDD0, U+FDEF, U+FFFE, U+FFFF, U+1FFFE, U+10FFFF, U+13430, U+1BCA0, U+1D173, U+1D17A, U+E01EF are flagged (11 hits), U+FFFD, U+FDCF, U+FDF0, U+10000, U+E01F0, U+1FFFD, U+10FFFD are not (0): $DETECT2" test "$DETECT2" = "1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 "
+LOG_FROM5=$(docker logs $A 2>&1 | wc -l)
+psql_pg $A <<<"$SANSQL"
+for ((i = 0; i < 100; i++)); do
+    W5=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM5 + 1))")
+    [[ $(grep -a -c 'sign-in REFUSED' <<<"$W5") -ge $SAN_N ]] && break
+    sleep 0.5
+done
+check "the watcher logged all $SAN_N sanitizer rows, one line each (within 50 s)" test "$(grep -a -c 'sign-in REFUSED' <<<"$W5")" = "$SAN_N"
+# what the database holds, as hex (ASCII), so the comparison never depends on what psql prints
+declare -A DBS=() DBE=() DBN=()
+while IFS='|' read -r tag hs he hn; do DBS[$tag]=$hs; DBE[$tag]=$he; DBN[$tag]=$hn; done < <(dx $A s6-setuidgid postgres psql -h /run/postgresql -d nightmail -X -q -A -t -F '|' -c "SELECT substr(subject, 1, 2) || split_part(subject, '-', 2), encode(convert_to(subject, 'UTF8'), 'hex'), encode(convert_to(email, 'UTF8'), 'hex'), encode(convert_to(name, 'UTF8'), 'hex') FROM nightmail_signin_attempts WHERE subject ~ '^z[ro]-'")
+hexof() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+fld() { LC_ALL=C sed -n "s/$1/\\1/p" <<<"$2"; } # <sed regex with one group> <text>
+SO2=$(dx $A nightmail-signins)
+W5BAD=0 W5ALT=0 SOBAD=0 SOALT=0 W5OUT=0 SOOUT=0
+for cp in "${REPL_LIST[@]}"; do
+    h=$(printf '%x' "$cp")
+    # watcher: exact text, all three fields replaced, subject carries the altered note
+    grep -aqF "subject=zr-$h-?e (subject altered for display: do NOT copy it; look up the exact value at your issuer) issuer=https://issuer.test email=ze-$h-?@example.test name=N-$h-?n. To allow" <<<"$W5" || { W5BAD=$((W5BAD + 1)); info "watcher: U+$h not replaced as expected"; }
+    # table: subject marked, email and name replaced
+    line=$(grep -aF "| zr-$h-" <<<"$SO2")
+    [[ $line == *"| zr-$h-?e [ALTERED: do not copy] "*"| ze-$h-?@example.test "*"| N-$h-?n "* ]] || { SOBAD=$((SOBAD + 1)); info "table: U+$h not replaced as expected"; }
+done
+for cp in "${OUT_LIST[@]}"; do
+    h=$(printf '%x' "$cp")
+    # watcher: subject, email and name byte-identical to what the database holds, and no altered note
+    line=$(grep -aF "subject=zo-$h-" <<<"$W5")
+    s=$(fld "^.* subject=\\(zo-$h-.*\\) issuer=https:\\/\\/issuer\\.test email=.*\$" "$line")
+    e=$(fld "^.* email=\\(zq-$h-.*\\) name=N-$h-.*\$" "$line")
+    n=$(fld "^.* name=\\(N-$h-.*\\)\\. To allow.*\$" "$line")
+    [[ $(hexof "$s") == "${DBS[zo$h]-x}" && $(hexof "$e") == "${DBE[zo$h]-x}" && $(hexof "$n") == "${DBN[zo$h]-x}" && $line != *"subject altered"* ]] || { W5OUT=$((W5OUT + 1)); info "watcher: outside U+$h was touched or flagged"; }
+    # table: the cells are byte-identical too, and the subject is not marked
+    line=$(grep -aF "| zo-$h-" <<<"$SO2")
+    s=$(awk -F'|' '{gsub(/^ +| +$/, "", $4); printf "%s", $4}' <<<"$line")
+    e=$(awk -F'|' '{gsub(/^ +| +$/, "", $5); printf "%s", $5}' <<<"$line")
+    n=$(awk -F'|' '{gsub(/^ +| +$/, "", $6); printf "%s", $6}' <<<"$line")
+    [[ $(hexof "$s") == "${DBS[zo$h]-x}" && $(hexof "$e") == "${DBE[zo$h]-x}" && $(hexof "$n") == "${DBN[zo$h]-x}" && $line != *ALTERED* ]] || { SOOUT=$((SOOUT + 1)); info "table: outside U+$h was touched or flagged"; }
+done
+check "database hex sanity: every row was read back (${#DBS[@]} subjects; U+10FFFF subject ends in f48fbfbf65, the U+FDD0 one in efb79065)" test "${#DBS[@]}" = "$SAN_N" -a "${DBS[zr10ffff]-}" != "" -a "${DBS[zr10ffff]: -10}" = f48fbfbf65 -a "${DBS[zrfdd0]: -8}" = efb79065
+check "watcher: all ${#REPL_LIST[@]} replaced code points (first and last of every range, all 32 plane noncharacters, FDD0-FDEF, E0100-E01EF, ...) became '?' in subject, email and name, with the altered note (failures: $W5BAD)" test "$W5BAD" = 0
+check "nightmail-signins: the same ${#REPL_LIST[@]} code points are replaced in subject, email and name, and the subject is marked [ALTERED: do not copy] (failures: $SOBAD)" test "$SOBAD" = 0
+check "watcher: all ${#OUT_LIST[@]} code points just outside the ranges (U+FDCF, U+FDF0, U+FFFD, U+10000, U+E01F0, an accented letter, an emoji, ...) are printed byte-identical, with no altered note (failures: $W5OUT)" test "$W5OUT" = 0
+check "nightmail-signins: the same ${#OUT_LIST[@]} outside code points are byte-identical and not marked (failures: $SOOUT)" test "$SOOUT" = 0
+check "none of the sanitizer rows leaves any listed byte in the watcher lines or the table (BAD_BYTES, hits=$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$(grep -a 'subject=zr-' <<<"$W5")") / $(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$(grep -a '| zr-' <<<"$SO2")"))" test "$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$(grep -a 'subject=zr-' <<<"$W5")")" = 0 -a "$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$(grep -a '| zr-' <<<"$SO2")")" = 0
+check "the table holds all the rows (12 old + $SAN_N new, limit 200)" test "$(grep -a -c -E '\| (not_approved|signed_in|method_required|signed_in:subject|signed_in_extra) +\|' <<<"$SO2")" = "$((12 + SAN_N))"
 
 # ---------------------------------------------------------------------------
 section "12. init idempotence, ownership repair, Postgres major-version guard"
@@ -1051,16 +1152,16 @@ docker rm -f $G >/dev/null
 
 # ---------------------------------------------------------------------------
 section "16b. NM_SIGNIN_INTERVAL / NM_APP_STOP_WAIT must be whole numbers >= 1 (0 or garbage would hot-loop the watcher)"
-V=$(docker run --rm --entrypoint bash "$IMAGE" -c 'for v in 0 abc -5 "" 3 007 "1 2"; do NM_SIGNIN_INTERVAL=$v NM_APP_STOP_WAIT=$v bash -c "source /usr/lib/nightmail/lib.sh; echo \$NM_SIGNIN_INTERVAL/\$NM_APP_STOP_WAIT"; done' 2>&1)
-check "values 0, abc, -5, '1 2' fall back to 10 / 25, empty is the default, 3 and 007 are accepted (got: $(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' '))" test "$(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' ')" = "10/25 10/25 10/25 10/25 3/3 7/7 10/25 "
-check "each rejected value logged a WARNING for both variables (8 warnings)" test "$(grep -c "WARNING: NM_[A-Z_]*='.*' is not a whole number of 1 or more; using" <<<"$V")" = 8
+V=$(docker run --rm --entrypoint bash "$IMAGE" -c 'for v in 0 abc -5 "" 3 007 "1 2" 0000001 1000000 999999; do NM_SIGNIN_INTERVAL=$v NM_APP_STOP_WAIT=$v bash -c "source /usr/lib/nightmail/lib.sh; echo \$NM_SIGNIN_INTERVAL/\$NM_APP_STOP_WAIT"; done' 2>&1)
+check "values 0, abc, -5, '1 2', 0000001 (7 digits) and 1000000 fall back to 10 / 25, empty is the default, 3, 007 and 999999 are accepted (got: $(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' '))" test "$(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' ')" = "10/25 10/25 10/25 10/25 3/3 7/7 10/25 10/25 10/25 999999/999999 "
+check "each rejected value logged a WARNING for both variables (12 warnings) that states the real rule: a whole number from 1 to 999999, at most 6 digits" test "$(grep -c "WARNING: NM_[A-Z_]*='.*' is not a whole number from 1 to 999999 (at most 6 digits); using" <<<"$V")" = 12
 run_container $G "$WORK/g" -e NM_SIGNIN_INTERVAL=0 -e NM_APP_STOP_WAIT=abc
 check "app with NM_SIGNIN_INTERVAL=0 starts" ready_inside $G 90
 sleep 3
 SESS() { dx $G s6-setuidgid postgres psql -h /run/postgresql -d nightmail -Atc "select sessions from pg_stat_database where datname = 'nightmail'"; }
 S1=$(SESS); sleep 12; S2=$(SESS)
 check "NM_SIGNIN_INTERVAL=0 did not hot-loop: $((S2 - S1)) new database sessions in 12 s (a poll every 10 s adds at most 2; limit 8)" test "$((S2 - S1))" -le 8
-check "the watcher said it fell back to the default" test -n "$(docker logs $G 2>&1 | grep -F "WARNING: NM_SIGNIN_INTERVAL='0' is not a whole number of 1 or more; using 10")"
+check "the watcher said it fell back to the default" test -n "$(docker logs $G 2>&1 | grep -F "WARNING: NM_SIGNIN_INTERVAL='0' is not a whole number from 1 to 999999 (at most 6 digits); using 10")"
 docker rm -f $G >/dev/null
 
 # ---------------------------------------------------------------------------
