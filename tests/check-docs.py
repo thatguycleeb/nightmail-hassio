@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift checker for the app's documentation (offline, standalone; needs PyYAML).
+r"""Drift checker for the app's documentation (offline, standalone; needs PyYAML).
 
     python3 -I tests/check-docs.py [APP_DIR]        APP_DIR defaults to ../nightmail next to this file
 
@@ -12,20 +12,38 @@ Fails (exit 1, one FAIL line per problem) when the docs and the product disagree
               of the Dockerfile
   commands    every nightmail-* helper named in DOCS.md/README.md/CHANGELOG.md is in rootfs/usr/local/bin, and
               every helper in that directory is documented in DOCS.md
-  quotes      every line between <!-- quote:START --> and <!-- quote:END --> in DOCS.md occurs verbatim in the
-              shell sources under rootfs (see QUOTES below for the exact rules)
+  quotes      every line between <!-- quote:START --> and <!-- quote:END --> in DOCS.md occurs in the shell
+              sources under rootfs (rules below); the same rules apply to the lines before the table in an
+              <!-- example:START --> ... <!-- example:END --> region
+  examples    in an example region the psql table header must list the columns of the SELECT in signin.sh,
+              in that order, and the prose "The columns are ..." must list the same names; the data rows and
+              the row count are illustrative and are NOT checked
   paths       every /data/... path in DOCS.md occurs in the sources (variables such as $NM_SECRETS expanded)
   links       relative markdown links exist; external links are on the ALLOWED_URLS list below
-  facts       numbers and names in the prose that come from code appear in both places (FACTS below)
+  facts       numbers and names in the prose that come from the code are compared with the code
+              (FACT_VALUES: the captured values must be EQUAL; FACT_STRINGS: the text must exist on both sides)
   hygiene     DOCS.md has the required headings in order and at most MAX_DOCS_LINES lines; docs are ASCII
 
 QUOTES. DOCS.md quotes log lines and messages from the code so that they can be found by searching the Log tab.
 Put them in a fenced block inside a quote region. For each non-blank line in the region:
   - a leading "[nightmail] " (and then "ERROR: " or "WARNING: ") is the prefix the logging functions print;
-    the prefix itself must exist in the sources, and is not part of the text compared;
-  - the rest is split at <placeholder> tokens and at "..." (an elision); every piece that holds a letter or
-    digit, trimmed, must occur verbatim in one source file (shell escapes \\" and \\$ are undone first, and
-    $NM_* path variables are expanded, so "$NM_SECRETS/x" matches "/data/secrets/x").
+    the prefix itself must exist in the sources and is not part of the text compared;
+  - the rest is split at <placeholder> tokens and at "..." (an elision) into pieces. ALL pieces of one doc line
+    must occur, in order, in ONE physical line of ONE source file (shell escapes \" and \$ are undone and
+    $NM_* path variables are expanded first, so "$NM_SECRETS/x" matches "/data/secrets/x"). A piece is trimmed
+    next to an elision and at the ends of the line, and exact next to a placeholder. The code between two
+    pieces that a <placeholder> stands for must contain an interpolation ($..., %s, %d or \(...) in the source;
+    only "..." may skip other text. So a line cannot be assembled from fragments of different source lines.
+
+WHAT THIS DOES NOT CHECK (read the docs yourself when you change these):
+  - upstream facts and numbers that are not in this repository: the 40 requests/minute sign-in limit, the 7 day
+    session, outcome names other than method_required, JOB_DRAIN, CONFIG_INVALID, Origin/X-Forwarded-For behaviour,
+    what Nightmail does in simulated mode;
+  - measurements and test counts: "about 411 checks", memory, log volume;
+  - Home Assistant UI wording and menu paths, and the container or host path names of a real installation;
+  - the severity prefix (ERROR/WARNING/none) against the function that prints the line, and what a <placeholder>
+    contains beyond "an interpolation exists there";
+  - docker command lines (only the helper names in them), the data rows of example output, and prose wording.
 """
 import re
 import sys
@@ -50,27 +68,33 @@ REQUIRED_HEADINGS = [
     "Updating",
     "What has and has not been verified",
 ]
-# (text that must be in DOCS.md, where it must also be, text that must be there). where: rootfs | config | dockerfile
-FACTS = [
-    ("up to 20 refusals", "rootfs", "NM_SIGNIN_STARTUP_MAX=20"),
-    ("last 24 hours", "rootfs", "NM_SIGNIN_WINDOW_HOURS=24"),
-    ("every 10 seconds", "rootfs", "nm_positive_int NM_SIGNIN_INTERVAL 10"),
-    ("whole number from 1 to 9999", "rootfs", "whole number from 1 to 9999"),
-    ("at most 200 rows", "rootfs", 'nm_signin_sql table "$((10#$hours))" 200 0'),
+# Existence on both sides: (text that must be in DOCS.md, where it must also be, text that must be there).
+# where: rootfs | config | dockerfile
+FACT_STRINGS = [
     ("[ALTERED: do not copy]", "rootfs", "[ALTERED: do not copy]"),
-    ('Outcomes "signed_in..." were admitted', "rootfs", 'Outcomes "signed_in..." were admitted'),
     ("contains a comma", "rootfs", "contains a comma"),
     ('"is empty"', "rootfs", "is empty"),
     ('"is not a string"', "rootfs", "is not a string"),
-    ("must be 1 to 65535", "rootfs", "must be 1-65535"),
+    ("`method_required`", "rootfs", "method_required"),
     ("`http://127.0.0.1:8787`", "rootfs", "NM_DEFAULT_PUBLIC_URL=http://127.0.0.1:8787"),
-    ("mode 0600", "rootfs", "chmod 0600"),
     ("`/health/ready`", "config", "/health/ready"),
-    ("`backup: cold`", "config", "backup: cold"),
-    ("`amd64` and `aarch64`", "config", "- aarch64"),
-    ("`amd64` and `aarch64`", "config", "- amd64"),
-    ("PostgreSQL 17", "dockerfile", "postgresql17"),
-    ("port 8787", "config", '"8787/tcp": 8787'),
+]
+# Values that must be EQUAL: (regex in DOCS.md, where, regex in the code). Every capture group of the first
+# regex is compared with the same group of the second; "{1}" in the code regex stands for the first DOCS value.
+# With no group in the code regex the (substituted) pattern must just occur. DOCS.md's first match is used.
+FACT_VALUES = [
+    (r"up to (\d+) refusals", "rootfs", r"NM_SIGNIN_STARTUP_MAX=(\d+)"),
+    (r"last (\d+) hours", "rootfs", r"NM_SIGNIN_WINDOW_HOURS=(\d+)"),
+    (r"every (\d+) seconds", "rootfs", r"nm_positive_int NM_SIGNIN_INTERVAL (\d+)"),
+    (r"whole number from 1 to (\d+), default (\d+)", "rootfs", r"whole number from 1 to (\d+), default (\d+)\)"),
+    (r"default (\d+), at most", "rootfs", r"local hours=\$\{1:-(\d+)\}"),
+    (r"at most (\d+) rows", "rootfs", r'nm_signin_sql table "\$\(\(10#\$hours\)\)" (\d+) 0'),
+    (r"it must be 1 to (\d+)\)", "rootfs", r"must be 1-(\d+)\)"),
+    (r"mode (0\d{3})", "rootfs", r"chmod {1}\b"),
+    (r"listens on port (\d+)", "config", r'"(\d+)/tcp": \d+'),
+    (r"exposed on host port (\d+)", "config", r'"\d+/tcp": (\d+)'),
+    (r"PostgreSQL (\d+)", "dockerfile", r"postgresql(\d+)\b"),
+    (r"`backup: (\w+)`", "config", r"^backup: (\w+)"),
 ]
 
 failures = []
@@ -102,6 +126,50 @@ def normalise(text, variables):
         text = text.replace("${" + name + "}", variables[name])
         text = re.sub(r"\$" + name + r"(?![A-Za-z0-9_])", lambda _m, v=variables[name]: v, text)
     return text
+
+
+def split_items(body):
+    """A quote line as alternating ("text", t) and ("gap", "ph" | "el") items, whitespace trimmed as the rules say."""
+    tokens = re.split(r"(<[^<>]+>|\.\.\.)", body)
+    items = []
+    for n, token in enumerate(tokens):
+        if n % 2:
+            items.append(("gap", "el" if token == "..." else "ph"))
+        else:
+            before = tokens[n - 1] if n else None
+            after = tokens[n + 1] if n + 1 < len(tokens) else None
+            if before is None or before == "...":
+                token = token.lstrip()
+            if after is None or after == "...":
+                token = token.rstrip()
+            if token:
+                items.append(("text", token))
+    return items
+
+
+INTERPOLATION = re.compile(r"\$|%[sd]|\\\(")
+
+
+def match_line(items, line):
+    """True when the text pieces occur in order in `line` and each <placeholder> gap holds an interpolation."""
+    pos = 0
+    seen_text = False
+    gap = None
+    for kind, value in items:
+        if kind == "gap":
+            gap = value
+            continue
+        idx = line.find(value, pos)
+        if idx < 0:
+            return False
+        if gap == "ph" and seen_text and not INTERPOLATION.search(line[pos:idx]):
+            return False
+        pos = idx + len(value)
+        seen_text = True
+        gap = None
+    if gap == "ph" and seen_text and not INTERPOLATION.search(line[pos:]):
+        return False
+    return seen_text
 
 
 def main(app):
@@ -138,6 +206,15 @@ def main(app):
 
     def in_sources(s):
         return any(s in c for c in corpus)
+
+    src_lines = []
+    for text in raw.values():
+        for line in text.splitlines():
+            src_lines.append(line)
+            src_lines.append(normalise(line, variables))
+
+    def line_in_sources(items):
+        return any(match_line(items, line) for line in src_lines)
 
     print(f"checking {app} ({len(files)} source files under rootfs, {len(variables)} path variables expanded)")
 
@@ -228,38 +305,76 @@ def main(app):
     if len(failures) == before:
         ok(f"commands: DOCS.md/README.md/CHANGELOG.md name only real helpers, and DOCS.md documents all of: {', '.join(sorted(helpers))}")
 
-    # ---- quotes ----------------------------------------------------------------------------------
+    # ---- quotes and examples ---------------------------------------------------------------------
     starts, ends = docs.count("<!-- quote:START -->"), docs.count("<!-- quote:END -->")
     regions = re.findall(r"<!-- quote:START -->(.*?)<!-- quote:END -->", docs, re.S)
     if starts != ends or starts != len(regions) or starts == 0:
         fail(f"DOCS.md: quote markers are unbalanced or missing (START={starts}, END={ends}, regions={len(regions)})")
+    estarts, eends = docs.count("<!-- example:START -->"), docs.count("<!-- example:END -->")
+    examples = re.findall(r"<!-- example:START -->(.*?)<!-- example:END -->", docs, re.S)
+    if estarts != eends or estarts != len(examples):
+        fail(f"DOCS.md: example markers are unbalanced (START={estarts}, END={eends}, regions={len(examples)})")
     prefixes = ["[nightmail] ERROR: ", "[nightmail] WARNING: ", "[nightmail] "]
-    checked = pieces = 0
+    counters = {"lines": 0, "pieces": 0}
     before = len(failures)
+
+    def check_quote_line(line, where):
+        body = line
+        for prefix in prefixes:
+            if line.startswith(prefix):
+                if not in_sources(prefix):
+                    fail(f"DOCS.md {where}: the prefix {prefix!r} is not printed by the sources: {line[:80]!r}")
+                body = line[len(prefix):]
+                break
+        items = split_items(body)
+        counters["lines"] += 1
+        counters["pieces"] += sum(1 for kind, _ in items if kind == "text")
+        if not line_in_sources(items):
+            fail(f"DOCS.md {where}: no single source line holds these pieces in order: {line[:120]!r}")
+
+    def region_lines(region):
+        return [ln.rstrip() for ln in region.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+
     for region in regions:
-        for line in region.splitlines():
-            line = line.rstrip()
-            if not line.strip() or line.strip().startswith("```"):
-                continue
-            body = line
-            for prefix in prefixes:
-                if line.startswith(prefix):
-                    if not in_sources(prefix):
-                        fail(f"DOCS.md quote: the prefix {prefix!r} is not printed by the sources: {line[:80]!r}")
-                    body = line[len(prefix):]
-                    break
-            checked += 1
-            for piece in re.split(r"<[^<>]+>|\.\.\.", body):
-                piece = piece.strip()
-                if not re.search(r"[A-Za-z0-9]", piece):
-                    continue
-                pieces += 1
-                if not in_sources(piece):
-                    fail(f"DOCS.md quote not found in the sources: {piece[:110]!r}")
-    if checked and len(failures) == before:
-        ok(f"quotes: {checked} quoted lines ({pieces} verbatim pieces) all occur in the sources under rootfs")
-    elif not checked:
+        for line in region_lines(region):
+            check_quote_line(line, "quote")
+    if regions and len(failures) == before:
+        ok(f"quotes: {counters['lines']} quoted lines ({counters['pieces']} pieces) each found, in order, in one line of one source file under rootfs")
+    elif not regions:
         fail("DOCS.md: no quoted lines found")
+
+    # example regions: the lines before the psql table are quotes; the table header is checked against the SELECT
+    before = len(failures)
+    sql_text = ""
+    for text in raw.values():
+        if "nm_signin_sql()" in text:
+            sql_text = text[text.index("nm_signin_sql()"):]
+    columns = []
+    for region in examples:
+        lines = region_lines(region)
+        sep = next((n for n, ln in enumerate(lines) if re.match(r"^-+(\+-+)+\s*$", ln)), None)
+        if sep is None or sep == 0:
+            fail("DOCS.md example: no psql table (header row followed by a ---+--- line) found")
+            continue
+        for line in lines[:sep - 1]:
+            check_quote_line(line, "example")
+        columns = [c.strip() for c in lines[sep - 1].split("|")]
+        pos = sql_text.find("SELECT")
+        for col in columns:
+            m = re.compile(r"\bAS\s+" + re.escape(col) + r"\b|(?<![\w])" + re.escape(col) + r",").search(sql_text, pos)
+            if not m:
+                fail(f"DOCS.md example: column {col!r} is not in the SELECT of nm_signin_sql, in this order")
+                break
+            pos = m.end()
+    if examples:
+        m = re.search(r"The columns are (.*?)\. ", docs)
+        listed = re.findall(r"`(\w+)`", m.group(1)) if m else []
+        if listed != columns:
+            fail(f"DOCS.md: 'The columns are ...' lists {listed}, the example table shows {columns}")
+        if len(failures) == before:
+            ok(f"examples: {len(examples)} example region(s); table columns {', '.join(columns)} match the SELECT in order and the prose; data rows are illustrative (not checked)")
+    else:
+        fail("DOCS.md: no <!-- example:START --> region (the nightmail-signins output example) found")
 
     # ---- paths -----------------------------------------------------------------------------------
     paths = set()
@@ -295,14 +410,44 @@ def main(app):
     # ---- facts -----------------------------------------------------------------------------------
     where = {"rootfs": None, "config": config_text, "dockerfile": dockerfile}
     before = len(failures)
-    for doc_text, kind, code_text in FACTS:
+    for doc_text, kind, code_text in FACT_STRINGS:
         if doc_text not in docs:
             fail(f"fact: DOCS.md no longer says {doc_text!r}")
         found = in_sources(code_text) if kind == "rootfs" else code_text in where[kind]
         if not found:
             fail(f"fact: {code_text!r} is not in the {kind} (DOCS.md says {doc_text!r})")
+    shown = []
+    for doc_re, kind, code_re in FACT_VALUES:
+        dm = re.search(doc_re, docs)
+        if not dm:
+            fail(f"fact: DOCS.md no longer matches /{doc_re}/")
+            continue
+        wanted = dm.groups()
+        pattern = code_re.replace("{1}", re.escape(wanted[0]))
+        texts = [t for t in corpus] if kind == "rootfs" else [where[kind]]
+        got = None
+        for text in texts:
+            cm = re.search(pattern, text, re.M)
+            if cm:
+                got = cm.groups()
+                break
+        if got is None:
+            fail(f"fact: the {kind} has nothing matching /{pattern}/ (DOCS.md says {dm.group(0)!r})")
+        elif got and got != wanted[:len(got)]:
+            fail(f"fact: DOCS.md says {dm.group(0)!r} but the {kind} says {got}")
+        else:
+            shown.append(dm.group(0))
+    # architectures and the allowed algorithm values come straight from config.yaml
+    am = re.search(r"\*\*Architectures:\*\*([^\n]*)", docs)
+    doc_arch = set(re.findall(r"`(\w+)`", am.group(1))) if am else set()
+    if doc_arch != set(config.get("arch") or []):
+        fail(f"fact: DOCS.md architectures {sorted(doc_arch)} differ from config.yaml arch {config.get('arch')}")
+    alg = re.fullmatch(r"list\((.+)\)", str(schema.get("account_id_token_alg", "")))
+    for value in (alg.group(1).split("|") if alg else []):
+        if f"`{value}`" not in rows.get("account_id_token_alg", "") + docs:
+            fail(f"fact: DOCS.md does not name the allowed account_id_token_alg value `{value}`")
     if len(failures) == before:
-        ok(f"facts: {len(FACTS)} statements in DOCS.md match the code, config.yaml or Dockerfile")
+        ok(f"facts: {len(FACT_STRINGS)} strings exist on both sides; {len(FACT_VALUES)} values equal the code ({'; '.join(shown)}); architectures {sorted(doc_arch)}")
 
     # ---- hygiene ---------------------------------------------------------------------------------
     before = len(failures)
