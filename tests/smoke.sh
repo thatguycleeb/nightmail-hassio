@@ -92,7 +92,11 @@ wait_ready() {
     return 1
 }
 
-dx() { docker exec "$@"; }
+# Every harness command runs with the image's own PATH. The exec-trace shims (section 13) sit first on the
+# PATH the CONTAINER was started with, and `docker exec` inherits that, so a plain `docker exec ... curl` or
+# `... psql` would write to the trace itself and make "the services called X" checks pass on their own.
+# Only trace_control deliberately goes through the shims.
+dx() { docker exec -e "PATH=$IMAGE_PATH" "$@"; }
 
 # api_pid <container>
 api_pid() {
@@ -134,7 +138,7 @@ in_data() { docker run --rm --entrypoint sh -v "$WORK/$1:/d" "$IMAGE" -c "$2"; }
 ready_inside() {
     local i
     for ((i = 0; i < $2 * 2; i++)); do
-        [[ $(docker exec "$1" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready 2>/dev/null) == 200 ]] && return 0
+        [[ $(dx "$1" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready 2>/dev/null) == 200 ]] && return 0
         sleep 0.5
     done
     return 1
@@ -161,7 +165,7 @@ HBA_PROBES=(
 #   error      anything else (timeout, missing binary, ...): never counts as a refusal
 hba_outcome() {
     local out rc
-    out=$(docker exec -u "$2" "$1" sh -c "PGCONNECT_TIMEOUT=5 $3 -Atc 'select 1' 2>&1"); rc=$?
+    out=$(dx -u "$2" "$1" sh -c "PGCONNECT_TIMEOUT=5 $3 -Atc 'select 1' 2>&1"); rc=$?
     if (( rc == 0 )); then echo connected
     elif grep -Eq 'authentication failed|no pg_hba.conf entry' <<<"$out"; then echo refused
     else echo error
@@ -190,16 +194,42 @@ wait_for_log() {
     return 1
 }
 
-hba_reload() { docker exec "$1" s6-setuidgid postgres psql -h /run/postgresql -U postgres -Atc 'select pg_reload_conf()' >/dev/null && sleep 1; }
+hba_reload() { dx "$1" s6-setuidgid postgres psql -h /run/postgresql -U postgres -Atc 'select pg_reload_conf()' >/dev/null && sleep 1; }
 
 # ---------------------------------------------------------------------------
 # Exec tracing. A test-only directory of PATH shims is bind-mounted read-only and put first on PATH
 # (`docker run -e PATH=...`). Every shim appends its full argv to /dev/shm/argv-trace.log and then execs
-# the real binary, so each process is recorded deterministically however short-lived it is (sampling
-# /proc cannot promise that). The log is compared against the secrets inside the container only.
+# the real binary (same PID, same signals), so each process is recorded deterministically however
+# short-lived it is (sampling /proc cannot promise that). The log is compared against the secrets inside
+# the container only. The shims stay on PATH for the child of a wrapper too: `s6-setuidgid postgres psql`
+# yields one record for the wrapper (whose argv carries the whole command line) and one for psql.
+#
+# LIMIT: s6-overlay's /init puts /command in front of PATH, so inside the s6 services and cont-init
+# `s6-setuidgid` resolves to /command/s6-setuidgid and the wrapper itself is NOT recorded there (it is in
+# `docker exec` with the shim PATH, which is what trace_control uses). Its CHILDREN are recorded, because
+# they are resolved through the shim directory. So `s6-setuidgid postgres psql -v p=SECRET` is caught
+# (the child psql's argv) but `s6-setuidgid postgres /usr/bin/psql -v p=SECRET` (absolute path, no shim)
+# shows up only as the MISSING psql record that the service-specific checks require, plus the static
+# check. Recording the wrapper would need the shim bind-mounted over the s6 binary itself.
+#
+# The suite's own `docker exec` calls run with the image PATH (see dx) and so leave no record; only the
+# sentinel control processes (trace_control) go through the shims on purpose.
+#
+# Shimmed: everything that can be handed a connection string, a password, a key or a token as an argument,
+# or that runs such a command on someone's behalf:
+#   psql pg_isready initdb pg_ctl postgres garage curl jq node s6-setuidgid   (the services and their clients)
+#   awk sed grep cat                                                          (text tools that read secrets)
+#   cmp mktemp head od tr install                                             (touch the secret files and the generator)
+# Deliberately NOT shimmed, because no argument of theirs is ever anything but a path, a mode, a count or a
+# duration chosen by the scripts, never data derived from a secret: mv rm rmdir touch chmod chown find ls
+# sync sleep kill wait. Interpreters (bash, sh) and shell builtins (printf, echo, test, kill, wait) cannot be
+# intercepted through PATH; the static check below looks at those lines instead.
 # ---------------------------------------------------------------------------
 TRACE_LOG=/dev/shm/argv-trace.log
-TRACED_BINARIES=(psql garage curl jq initdb pg_ctl node awk sed grep cat)
+TRACED_BINARIES=(psql pg_isready initdb pg_ctl postgres garage curl jq node s6-setuidgid awk sed grep cat cmp mktemp head od tr install)
+# sentinel records per trace_control: `psql -V` (1) + `s6-setuidgid postgres psql -V` (wrapper + psql = 2)
+# + `s6-setuidgid garage garage --version` (wrapper + garage = 2)
+CONTROL_RECORDS=5
 
 make_trace_shims() { # <dir>
     local bin
@@ -212,22 +242,24 @@ us=$(printf '\037')
 line=$name
 for a in "$@"; do line=$line$us$a; done
 ( umask 0; printf '%s\n' "$line" >>/dev/shm/argv-trace.log )
-# drop the shim directory wherever it sits in PATH (s6 may put its own directories first)
-rest=
+# Find the real binary: the first match outside this directory. It is run by absolute path and with PATH
+# untouched, so a wrapper such as s6-setuidgid still resolves ITS child through the shims.
+real=
 oldifs=$IFS
 IFS=:
 for d in $PATH; do
-    if [ "$d" != /nm-shims ]; then rest=${rest:+$rest:}$d; fi
+    if [ -n "$d" ] && [ "$d" != /nm-shims ] && [ -x "$d/$name" ] && [ ! -d "$d/$name" ]; then
+        real=$d/$name
+        break
+    fi
 done
 IFS=$oldifs
-PATH=$rest
-exec "$name" "$@"
+[ -n "$real" ] || { echo "trace-shim: no real $name on PATH" >&2; exit 127; }
+exec "$real" "$@"
 SHIM
     chmod 0755 "$1/trace-shim"
     for bin in "${TRACED_BINARIES[@]}"; do ln -sf trace-shim "$1/$bin"; done
 }
-
-IMAGE_PATH=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^PATH=//p')
 
 # run_traced <name> <dir> [docker run args...]: run_container with the shims first on PATH.
 run_traced() {
@@ -237,7 +269,7 @@ run_traced() {
 }
 
 # trace_lines <container>: number of lines in the trace log so far.
-trace_lines() { docker exec "$1" sh -c "wc -l <$TRACE_LOG 2>/dev/null || echo 0"; }
+trace_lines() { dx "$1" sh -c "wc -l <$TRACE_LOG 2>/dev/null || echo 0"; }
 
 # trace_check <container> <from-line> <sentinel>: runs inside the container and prints
 #   binaries <names of traced binaries seen since from-line>
@@ -245,7 +277,7 @@ trace_lines() { docker exec "$1" sh -c "wc -l <$TRACE_LOG 2>/dev/null || echo 0"
 #   leaks <binary name>   (one line per leaking binary; the values themselves are never printed)
 #   error <text>          (the check itself could not run)
 trace_check() {
-    docker exec -e SENT="$3" "$1" bash -c '
+    dx -e SENT="$3" -e "RE=^($(IFS='|'; echo "${TRACED_BINARIES[*]}"))\$" "$1" bash -c '
         log=/dev/shm/argv-trace.log; from=$1; umask 077
         for f in pg_password s3_secret root_secret garage_rpc_secret garage_admin_token; do
             [ -s /data/secrets/$f ] || { echo "error secret $f is missing or empty"; exit 0; }   # an empty pattern would match everything
@@ -253,7 +285,7 @@ trace_check() {
         done >/dev/shm/pat
         tail -n +"$((from + 1))" "$log" >/dev/shm/seg
         # A record starts with a traced binary name; arguments that contain newlines (jq programs) continue it.
-        re="^(psql|garage|curl|jq|initdb|pg_ctl|node|awk|sed|grep|cat)$"
+        re=$RE
         echo "binaries $(awk -F"$(printf "\037")" -v re="$re" "\$1 ~ re {print \$1}" /dev/shm/seg | sort -u | tr "\n" " ")"
         echo "control $(grep -c -F -e "$SENT" /dev/shm/seg)"
         grep -n -F -f /dev/shm/pat /dev/shm/seg | cut -d: -f1 >/dev/shm/hits
@@ -261,20 +293,36 @@ trace_check() {
         rm -f /dev/shm/pat /dev/shm/seg /dev/shm/hits' _ "$2"
 }
 
+# trace_count <container> <from-line> <sentinel> <ERE>: how many traced records since from-line match the
+# pattern. Records are matched as one line with the fields joined by single spaces ("psql -h /run/... -v
+# ON_ERROR_STOP=1 ..."), so a pattern can pin a binary AND its characteristic arguments. Sentinel records
+# (the suite's own control processes) are excluded, so a call counted here was made by the product.
+trace_count() {
+    dx -e SENT="$3" -e PAT="$4" "$1" bash -c '
+        tail -n +"$(($1 + 1))" /dev/shm/argv-trace.log | grep -vF -e "$SENT" | tr "\037" " " | grep -Ec -e "$PAT"
+        exit 0' _ "$2"
+}
+
 # The short-lived positive control: a sentinel carried in argv of a few-millisecond process through the
-# same shim path the services use (including the uid switch). A tracer that misses short processes fails.
+# same shim path the services use (including the uid switch). A tracer that misses short processes, or
+# a wrapper that hides its child, makes the CONTROL_RECORDS count come out short. This is the only place
+# that deliberately puts the shims on the PATH of a `docker exec`.
 trace_control() { # <container> <sentinel>
-    docker exec "$1" psql -V "$2" >/dev/null
-    docker exec "$1" s6-setuidgid postgres psql -V "$2" >/dev/null
-    docker exec "$1" s6-setuidgid garage garage --version "$2" >/dev/null
+    local d=(docker exec -e "PATH=/nm-shims:$IMAGE_PATH" "$1")
+    "${d[@]}" psql -V "$2" >/dev/null
+    "${d[@]}" s6-setuidgid postgres psql -V "$2" >/dev/null
+    "${d[@]}" s6-setuidgid garage garage --version "$2" >/dev/null
 }
 
 # Static companion check on the shipped scripts: no secret-bearing variable inside the argument list of
-# psql / garage / curl (stdin redirections are fine). The trace is the real test; this catches it earlier.
+# psql / pg_isready / garage / curl / s6-setuidgid (stdin redirections are fine). The trace is the real
+# test; this catches it earlier. It matches variable NAMES on a single line only (DATABASE_URL, PGPASSWORD,
+# nm_secret, pw/pass/password/secret/token/cfg/root/s3_key/rpc/admin, and `-v name=` psql variables), so a
+# renamed variable or a value split over lines gets past it. It is a cheap backup, not a proof.
 static_argv_check() {
     local f hits=0
     for f in "$ROOT"/nightmail/rootfs/etc/services.d/*/run "$ROOT"/nightmail/rootfs/etc/cont-init.d/* "$ROOT"/nightmail/rootfs/usr/lib/nightmail/lib.sh; do
-        if grep -vE '^[[:space:]]*#' "$f" | grep -nE '\b(psql|psql_admin|garage|garage_cli|curl)\b[^<|#]*(\$\{?(pw|secret|token|cfg|root|s3_key|rpc|admin)\b|nm_secret|[[:space:]]-v[[:space:]]+pw=)'; then
+        if grep -vE '^[[:space:]]*#' "$f" | grep -nE '\b(psql|psql_admin|pg_isready|garage|garage_cli|curl|s6-setuidgid)\b[^<|#]*(\$\{?(pw|pass|password|secret|token|cfg|root|s3_key|rpc|admin|DATABASE_URL|PGPASSWORD)\b|nm_secret|DATABASE_URL|PGPASSWORD|[[:space:]]-v[[:space:]]+"?[a-z_]+=)'; then
             echo "      ^ in $f"
             hits=$((hits + 1))
         fi
@@ -293,6 +341,9 @@ fi
 # is installed only after these checks pass.
 preflight_fail() { echo "$*"; if (( OWN_WORK )); then rmdir "$WORK" 2>/dev/null; fi; exit 2; }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || preflight_fail "image $IMAGE not found (BUILD=1 builds it)"
+# The image's own PATH (without any shim directory); read after BUILD=1 so it describes the image under test.
+IMAGE_PATH=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^PATH=//p')
+[[ -n $IMAGE_PATH ]] || preflight_fail "image $IMAGE has no PATH in its config"
 for n in "${NAMES[@]}"; do
     if docker container inspect "$n" >/dev/null 2>&1; then preflight_fail "container $n already exists; remove it first"; fi
 done
@@ -413,8 +464,8 @@ dx $A bash -c 'umask 077; for f in /data/secrets/*; do cat "$f"; echo; done > /d
 SECRET_FILES=$(dx $A sh -c 'ls /data/secrets | wc -l')
 info "secret files: $SECRET_FILES; modes: $(dx $A sh -c 'stat -c "%a" /data/secrets /data/secrets/* | sort | uniq -c | tr "\n" ";"')"
 check "6 secret files, dir 700, files 600" test "$SECRET_FILES" = 6 -a "$(dx $A sh -c 'stat -c %a /data/secrets; stat -c %a /data/secrets/* | sort -u')" = $'700\n600'
-LOGHITS=$(docker logs $A 2>&1 | docker exec -i $A grep -c -F -f /dev/shm/pat -)
-INSPECTHITS=$(docker inspect $A | docker exec -i $A grep -c -F -f /dev/shm/pat -)
+LOGHITS=$(docker logs $A 2>&1 | dx -i $A grep -c -F -f /dev/shm/pat -)
+INSPECTHITS=$(docker inspect $A | dx -i $A grep -c -F -f /dev/shm/pat -)
 check "no secret value in docker logs (hits=$LOGHITS)" test "$LOGHITS" = 0
 check "no secret value in docker inspect (hits=$INSPECTHITS)" test "$INSPECTHITS" = 0
 FSHITS=$(dx $A sh -c 'find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /data \) -prune -o -type f ! -path /dev/shm/pat -print0 | xargs -0 grep -lF -f /dev/shm/pat 2>/dev/null')
@@ -435,7 +486,7 @@ done < <(hba_report $A)
 check "pg_hba.conf holds exactly the two intended rules" test "$(dx $A sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
 
 # ---------------------------------------------------------------------------
-section "8b. static: no secret-bearing variable in the argument list of psql / garage / curl"
+section "8b. static: no secret-bearing variable in the argument list of psql / pg_isready / garage / curl / s6-setuidgid (names, single lines; a backup, not a proof)"
 check "shipped scripts keep secrets out of command arguments (the exec trace in section 13 is the real test)" static_argv_check
 
 # ---------------------------------------------------------------------------
@@ -632,10 +683,24 @@ trace_control $F "$SENT"
 TRACE=$(trace_check $F 0 "$SENT")
 SEEN=$(sed -n 's/^binaries //p' <<<"$TRACE")
 info "first start, traced binaries: $SEEN"
-for bin in initdb psql garage curl node jq; do
-    check "first start traced a call to $bin (the shims really sit on the services' PATH)" has " $bin " " $SEEN"
-done
-check "positive control: the 3 short-lived sentinel processes were traced (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = 3
+# Service-specific records. Each pattern pins a binary AND the arguments the product passes to it, counted
+# with trace_count, which skips the sentinel control records and (through dx) never sees the suite's own execs.
+# A product call that dodges the shims (an absolute path, another binary) leaves its record missing here.
+tcheck() { # <phase> <FROM> <sentinel> <label> <ERE> [min count, default 1]
+    check "$1 traced $4" test "$(trace_count $F "$2" "$3" "$5")" -ge "${6:-1}"
+}
+tcheck "first start" 0 "$SENT" "initdb of the scratch cluster (cont-init)" '^initdb -D /data/postgres\.initdb '
+tcheck "first start" 0 "$SENT" "the postgres daemon through s6-setuidgid" '^postgres -D /data/postgres '
+tcheck "first start" 0 "$SENT" "the garage daemon through s6-setuidgid" '^garage -c /data/garage/garage\.toml server$'
+tcheck "first start" 0 "$SENT" "pg_isready against 127.0.0.1:5432 as nightmail (no connection string)" '^pg_isready -q -h 127\.0\.0\.1 -p 5432 -U nightmail -d nightmail$'
+tcheck "first start" 0 "$SENT" "psql with ON_ERROR_STOP (role and database bootstrap)" '^psql .*-v ON_ERROR_STOP=1'
+tcheck "first start" 0 "$SENT" "garage CLI calls (layout, bucket, key)" '^garage -c /data/garage/garage\.toml (status|layout|bucket|key)( |\$)'
+tcheck "first start" 0 "$SENT" "curl -K - (S3 key import, config on stdin)" '^curl .* -K -$'
+tcheck "first start" 0 "$SENT" "node migrate.js" '^node /opt/nightmail/dist/migrate\.js$'
+tcheck "first start" 0 "$SENT" "node server.js" '^node /opt/nightmail/dist/server\.js$'
+tcheck "first start" 0 "$SENT" "node runner.js" '^node /opt/nightmail/dist/runner\.js$'
+tcheck "first start" 0 "$SENT" "jq (options)" '^jq '
+check "positive control: $CONTROL_RECORDS sentinel records (psql, wrapper+psql, wrapper+garage) were traced (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = "$CONTROL_RECORDS"
 check "first start (initdb, role, key import, migrate): no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
 
 FLOGS=$(docker logs $F 2>&1)
@@ -656,10 +721,14 @@ trace_control $F "$SENT2"
 TRACE=$(trace_check $F "$FROM" "$SENT2")
 SEEN=$(sed -n 's/^binaries //p' <<<"$TRACE")
 info "api restart, traced binaries: $SEEN"
-for bin in psql garage node; do
-    check "api restart traced a call to $bin" has " $bin " " $SEEN"
-done
-check "positive control seen during the api restart window (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = 3
+tcheck "api restart" "$FROM" "$SENT2" "pg_isready against 127.0.0.1:5432 as nightmail" '^pg_isready -q -h 127\.0\.0\.1 -p 5432 -U nightmail -d nightmail$'
+tcheck "api restart" "$FROM" "$SENT2" "psql with ON_ERROR_STOP (role and database bootstrap runs on every start)" '^psql .*-v ON_ERROR_STOP=1'
+tcheck "api restart" "$FROM" "$SENT2" "garage CLI calls" '^garage -c /data/garage/garage\.toml (status|layout|bucket|key)( |$)'
+tcheck "api restart" "$FROM" "$SENT2" "node migrate.js" '^node /opt/nightmail/dist/migrate\.js$'
+tcheck "api restart" "$FROM" "$SENT2" "node server.js" '^node /opt/nightmail/dist/server\.js$'
+check "api restart made no curl call (the key exists, so no import)" test "$(trace_count $F "$FROM" "$SENT2" '^curl ')" = 0
+check "api restart did not run initdb" test "$(trace_count $F "$FROM" "$SENT2" '^initdb ')" = 0
+check "positive control seen during the api restart window (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = "$CONTROL_RECORDS"
 check "api restart: no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
 
 # ---------------------------------------------------------------------------
@@ -706,6 +775,7 @@ GCODE=$(timeout 90 docker wait $G 2>/dev/null)
 GLOGS=$(docker logs $G 2>&1)
 check "interrupted initdb: init stops the container (exit ${GCODE:-none}) after the shim ran" test -n "$GCODE" -a "${GCODE:-0}" != 0 -a -n "$(grep -F 'shim: initdb interrupted' <<<"$GLOGS")"
 check "interrupted initdb: /data/postgres does not look like a cluster (no PG_VERSION)" in_data g 'test ! -e /d/postgres/PG_VERSION'
+check "interrupted initdb: the interrupted scratch cluster is on disk with its PG_VERSION (the state under test exists)" in_data g 'test -e /d/postgres.initdb/PG_VERSION'
 docker rm -f $G >/dev/null
 run_container $G "$WORK/g"
 check "same volume, no shim: the app becomes ready" ready_inside $G 60
@@ -727,7 +797,7 @@ check "api logs the clear 409 paragraph" wait_for_log $G "$LOG_FROM" 'was delete
 KEYLOG=$(docker logs $G 2>&1 | tail -n +"$((LOG_FROM + 1))")
 check "the error names the recovery (delete s3_key_id and s3_secret, start again)" has 'delete /data/secrets/s3_key_id and /data/secrets/s3_secret' "$KEYLOG"
 check "no bare curl error line any more" test -z "$(grep 'curl: (22)' <<<"$KEYLOG")"
-check "the logs carry no secret value" test "$(docker logs $G 2>&1 | docker exec -i $G bash -c 'for f in pg_password s3_secret root_secret garage_rpc_secret garage_admin_token; do cat /data/secrets/$f; echo; done >/dev/shm/pat; grep -c -F -f /dev/shm/pat -; rm -f /dev/shm/pat')" = 0
+check "the logs carry no secret value" test "$(docker logs $G 2>&1 | dx -i $G bash -c 'for f in pg_password s3_secret root_secret garage_rpc_secret garage_admin_token; do cat /data/secrets/$f; echo; done >/dev/shm/pat; grep -c -F -f /dev/shm/pat -; rm -f /dev/shm/pat')" = 0
 docker stop -t 60 $G >/dev/null
 in_data g 'rm -f /d/secrets/s3_key_id /d/secrets/s3_secret'
 docker start $G >/dev/null
