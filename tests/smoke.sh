@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Phase 2 smoke tests for the nightmail-hassio image (amd64, local Docker).
+# Smoke tests for the nightmail-hassio image (amd64, local Docker): runtime (phase 2) and sign-in setup (phase 3).
 #
 #   tests/smoke.sh [WORKDIR]          WORKDIR gets one subdirectory per container
-#   BUILD=1 tests/smoke.sh            build nightmail-hassio:phase2 first
+#   BUILD=1 tests/smoke.sh            build nightmail-hassio:phase3 first
 #   IMAGE=... KEEP=1 tests/smoke.sh   other image tag / keep containers + data
-#   NM_SMOKE_PORT_A / NM_SMOKE_PORT_B host ports (defaults 18787 / 18788)
+#   NM_SMOKE_PORT_A / NM_SMOKE_PORT_B host ports (defaults 18787 / 18788); NM_SMOKE_PREFIX container name prefix
 #
 # Fake values only. Live SES is never enabled except in one container that has
 # NO network (`--network none`) to check the env mapping and the warning.
 # Generated secrets stay inside the containers' /data volumes; values are never
 # printed or copied out (checks compare hashes or grep inside the container).
-# Cleans up only the nm-phase2-* containers and directories it created.
+# Cleans up only the nm-phase3-* containers and directories it created.
 set -uo pipefail
 
-IMAGE=${IMAGE:-nightmail-hassio:phase2}
+IMAGE=${IMAGE:-nightmail-hassio:phase3}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$HERE")
 OWN_WORK=0
@@ -25,8 +25,9 @@ else
     OWN_WORK=1
 fi
 WORK=$(cd "$WORK" && pwd)
-NAMES=(nm-phase2-a nm-phase2-b nm-phase2-c nm-phase2-e nm-phase2-f nm-phase2-g nm-phase2-probe)
-DIRS=(a b c e f g)
+PFX=${NM_SMOKE_PREFIX:-nm-phase3} # container name prefix (parallel runs need different ones)
+NAMES=("$PFX-a" "$PFX-b" "$PFX-c" "$PFX-e" "$PFX-f" "$PFX-g" "$PFX-h" "$PFX-probe")
+DIRS=(a b c e f g h)
 APORT=${NM_SMOKE_PORT_A:-18787}
 BPORT=${NM_SMOKE_PORT_B:-18788}
 PASSES=0
@@ -128,6 +129,7 @@ run_in_app_env() { # <container> <script-in-container> [args] ; extra env via do
 }
 
 has() { grep -q -- "$1" <<<"$2"; }
+hasf() { grep -qF -- "$1" <<<"$2"; } # fixed string
 
 ready_ok() { wait_ready "$@" >/dev/null; }
 
@@ -283,6 +285,10 @@ trace_check() {
             [ -s /data/secrets/$f ] || { echo "error secret $f is missing or empty"; exit 0; }   # an empty pattern would match everything
             cat /data/secrets/$f; echo
         done >/dev/shm/pat
+        # the OIDC client key: the whole JSON line and its private member d on its own
+        [ -s /data/secrets/oidc_client_key.json ] || { echo "error secret oidc_client_key.json is missing or empty"; exit 0; }
+        cat /data/secrets/oidc_client_key.json >>/dev/shm/pat
+        node -e "process.stdout.write(JSON.parse(require(\"fs\").readFileSync(\"/data/secrets/oidc_client_key.json\", \"utf8\")).d + \"\n\")" >>/dev/shm/pat
         tail -n +"$((from + 1))" "$log" >/dev/shm/seg
         # A record starts with a traced binary name; arguments that contain newlines (jq programs) continue it.
         re=$RE
@@ -315,14 +321,14 @@ trace_control() { # <container> <sentinel>
 }
 
 # Static companion check on the shipped scripts: no secret-bearing variable inside the argument list of
-# psql / pg_isready / garage / curl / s6-setuidgid (stdin redirections are fine). The trace is the real
+# psql / pg_isready / garage / curl / s6-setuidgid / node (stdin redirections are fine). The trace is the real
 # test; this catches it earlier. It matches variable NAMES on a single line only (DATABASE_URL, PGPASSWORD,
 # nm_secret, pw/pass/password/secret/token/cfg/root/s3_key/rpc/admin, and `-v name=` psql variables), so a
 # renamed variable or a value split over lines gets past it. It is a cheap backup, not a proof.
 static_argv_check() {
     local f hits=0
-    for f in "$ROOT"/nightmail/rootfs/etc/services.d/*/run "$ROOT"/nightmail/rootfs/etc/cont-init.d/* "$ROOT"/nightmail/rootfs/usr/lib/nightmail/lib.sh; do
-        if grep -vE '^[[:space:]]*#' "$f" | grep -nE '\b(psql|psql_admin|pg_isready|garage|garage_cli|curl|s6-setuidgid)\b[^<|#]*(\$\{?(pw|pass|password|secret|token|cfg|root|s3_key|rpc|admin|DATABASE_URL|PGPASSWORD)\b|nm_secret|DATABASE_URL|PGPASSWORD|[[:space:]]-v[[:space:]]+"?[a-z_]+=)'; then
+    for f in "$ROOT"/nightmail/rootfs/etc/services.d/*/run "$ROOT"/nightmail/rootfs/etc/cont-init.d/* "$ROOT"/nightmail/rootfs/usr/lib/nightmail/*.sh "$ROOT"/nightmail/rootfs/usr/local/bin/*; do
+        if grep -vE '^[[:space:]]*#' "$f" | grep -nE '\b(psql|psql_admin|nm_signin_psql|pg_isready|garage|garage_cli|curl|s6-setuidgid|node|nm_oidc_key)\b[^<|#]*(\$\{?(pw|pass|password|secret|token|cfg|root|s3_key|rpc|admin|client_key|opt|pub|DATABASE_URL|PGPASSWORD)\b|nm_secret|nm_oidc_key_json|DATABASE_URL|PGPASSWORD|[[:space:]]-v[[:space:]]+"?[a-z_]+=)'; then
             echo "      ^ in $f"
             hits=$((hits + 1))
         fi
@@ -361,7 +367,7 @@ trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 section "1. cold start (empty /data)"
-A=nm-phase2-a
+A="$PFX-a"
 write_options "$WORK/a" "$(default_options "http://127.0.0.1:$APORT")"
 START=$(now)
 run_container $A "$WORK/a" -p "127.0.0.1:$APORT:8787"
@@ -430,7 +436,7 @@ PROBE='const net=require("net");const [h,...ports]=process.argv.slice(1);
 Promise.all(ports.map(p=>new Promise(r=>{const s=net.connect({host:h,port:+p,timeout:2000});
 s.on("connect",()=>{s.destroy();r(p+" open")});s.on("timeout",()=>{s.destroy();r(p+" timeout")});
 s.on("error",e=>r(p+" "+e.code))}))).then(x=>console.log(x.join("\n")))'
-PROBE_OUT=$(docker run --rm --name nm-phase2-probe --entrypoint node "$IMAGE" -e "$PROBE" "$IP" 8787 5432 3900 3901 3903)
+PROBE_OUT=$(docker run --rm --name "$PFX-probe" --entrypoint node "$IMAGE" -e "$PROBE" "$IP" 8787 5432 3900 3901 3903)
 sed 's/^/      /' <<<"$PROBE_OUT"
 check "8787 reachable from another container" has '^8787 open' "$PROBE_OUT"
 for p in 5432 3900 3901 3903; do
@@ -460,10 +466,11 @@ check "runner is draining jobs" has 'JOB_DRAIN\|RUNNER_READY' "$(docker logs $A 
 
 # ---------------------------------------------------------------------------
 section "8. secrets hygiene"
-dx $A bash -c 'umask 077; for f in /data/secrets/*; do cat "$f"; echo; done > /dev/shm/pat'
+# The JSON key file ends with a newline: blank lines are dropped, because an empty -F pattern matches every line.
+dx $A bash -c 'umask 077; for f in /data/secrets/*; do cat "$f"; echo; done | grep -v "^\$" > /dev/shm/pat'
 SECRET_FILES=$(dx $A sh -c 'ls /data/secrets | wc -l')
 info "secret files: $SECRET_FILES; modes: $(dx $A sh -c 'stat -c "%a" /data/secrets /data/secrets/* | sort | uniq -c | tr "\n" ";"')"
-check "6 secret files, dir 700, files 600" test "$SECRET_FILES" = 6 -a "$(dx $A sh -c 'stat -c %a /data/secrets; stat -c %a /data/secrets/* | sort -u')" = $'700\n600'
+check "7 secret files (6 secrets + the OIDC client key), dir 700, files 600" test "$SECRET_FILES" = 7 -a "$(dx $A sh -c 'stat -c %a /data/secrets; stat -c %a /data/secrets/* | sort -u')" = $'700\n600'
 LOGHITS=$(docker logs $A 2>&1 | dx -i $A grep -c -F -f /dev/shm/pat -)
 INSPECTHITS=$(docker inspect $A | dx -i $A grep -c -F -f /dev/shm/pat -)
 check "no secret value in docker logs (hits=$LOGHITS)" test "$LOGHITS" = 0
@@ -486,7 +493,7 @@ done < <(hba_report $A)
 check "pg_hba.conf holds exactly the two intended rules" test "$(dx $A sh -c "grep -cvE '^[[:space:]]*(#|\$)' /data/postgres/pg_hba.conf")" = 2
 
 # ---------------------------------------------------------------------------
-section "8b. static: no secret-bearing variable in the argument list of psql / pg_isready / garage / curl / s6-setuidgid (names, single lines; a backup, not a proof)"
+section "8b. static: no secret-bearing variable in the argument list of psql / pg_isready / garage / curl / s6-setuidgid / node (names, single lines; a backup, not a proof)"
 check "shipped scripts keep secrets out of command arguments (the exec trace in section 13 is the real test)" static_argv_check
 
 # ---------------------------------------------------------------------------
@@ -495,6 +502,7 @@ dx $A "${PSQL[@]}" 'create table smoke_marker(v text); insert into smoke_marker 
 DX_ENV=()
 run_in_app_env $A /tmp/s3-smoke.mjs put-marker >/dev/null 2>&1
 SUMS_BEFORE=$(dx $A sh -c 'cd /data/secrets && sha256sum *')
+KEY_SUM_BEFORE=$(dx $A sha256sum /data/secrets/oidc_client_key.json)
 check "marker row and S3 object created" test "$(dx $A "${PSQL[@]}" 'select count(*) from smoke_marker')" = 1
 
 T0=$(now)
@@ -506,7 +514,8 @@ check "stop well under the 60s config timeout (${STOP_S}s)" awk -v s="$STOP_S" '
 check "stop exit code is 0 (or 143)" test "$EXIT_CODE" = 0 -o "$EXIT_CODE" = 143
 LOGS_AFTER_STOP=$(docker logs $A 2>&1)
 check "Postgres logged 'received fast shutdown request'" has 'received fast shutdown request' "$LOGS_AFTER_STOP"
-check "API and worker went away before Postgres (no client was cut off)" test -z "$(grep -E 'terminating connection due to administrator command|POSTGRES_POOL_ERROR' <<<"$LOGS_AFTER_STOP")"
+check "normal stop: no database client was still running when Postgres was signalled (no 'still running after')" test -z "$(grep 'still running after' <<<"$LOGS_AFTER_STOP")"
+check "API, worker and sign-in watcher went away before Postgres (no client was cut off)" test -z "$(grep -E 'terminating connection due to administrator command|POSTGRES_POOL_ERROR' <<<"$LOGS_AFTER_STOP")"
 check "Postgres logged a clean 'database system is shut down'" has 'database system is shut down' "$LOGS_AFTER_STOP"
 
 LINES_BEFORE=$(docker logs $A 2>&1 | wc -l)
@@ -519,6 +528,7 @@ else
 fi
 NEW_LOGS=$(docker logs $A 2>&1 | tail -n +"$((LINES_BEFORE + 1))")
 check "no crash recovery after the graceful stop" test -z "$(grep -E 'not properly shut down|automatic recovery|crash' <<<"$NEW_LOGS")"
+check "OIDC client key file byte-identical after restart" test "$(dx $A sha256sum /data/secrets/oidc_client_key.json)" = "$KEY_SUM_BEFORE"
 check "secrets byte-identical after restart" test "$(dx $A sh -c 'cd /data/secrets && sha256sum *')" = "$SUMS_BEFORE"
 check "DB marker row survived" test "$(dx $A "${PSQL[@]}" 'select v from smoke_marker')" = survives-restart
 docker cp "$HERE/s3-smoke.mjs" $A:/tmp/s3-smoke.mjs
@@ -540,16 +550,20 @@ fi
 # ---------------------------------------------------------------------------
 section "9. option edge cases"
 
-# (a)(c)(d)(e)(f): empty public_url, client id without key, subjects, typed AWS keys with live SES off
-B=nm-phase2-b
+# (a)(c)(d)(e)(f): empty public_url, client id with no key option (the generated key is used), subjects, typed AWS keys with live SES off
+B="$PFX-b"
 write_options "$WORK/b" '{"public_url":"","account_issuer":"https://account.anoma.ly","account_client_id":"fake-client-id","account_client_private_key":"","account_required_acr":"","allowed_subjects":["a","b"],"enable_live_ses":false,"default_ses_region":"us-east-1","aws_access_key_id":"AKIAFAKEFAKEFAKE0000","aws_secret_access_key":"fakefakefakefakefakefakefakefakefakefake"}'
 run_container $B "$WORK/b" -p "127.0.0.1:$BPORT:8787"
 if BREADY=$(wait_ready $BPORT 120); then pass "(a) empty public_url: container starts and is healthy (${BREADY}s)"; else fail "(a) empty public_url: not healthy"; fi
 check "(a) WARNING about public_url logged" has 'WARNING: public_url is not set' "$(docker logs $B 2>&1)"
 check "API process env is readable (sanity for the checks below)" env_sanity $B
 BNAMES=$(env_names $B)
-check "(c) ACCOUNT_CLIENT_ID not exported without a key" test -z "$(grep -x ACCOUNT_CLIENT_ID <<<"$BNAMES")"
-check "(c) ACCOUNT_CLIENT_PRIVATE_KEY not exported" test -z "$(grep -x ACCOUNT_CLIENT_PRIVATE_KEY <<<"$BNAMES")"
+# Phase 3 changed this case: with a client id and an empty key option the app's own generated key is used,
+# so both variables are exported (before, "client id without key" exported neither).
+check "(c) client id set + generated key: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY both exported" test "$(grep -cE '^ACCOUNT_CLIENT_(ID|PRIVATE_KEY)$' <<<"$BNAMES")" = 2
+check "(c) ACCOUNT_CLIENT_ID is the configured id" test "$(env_value $B ACCOUNT_CLIENT_ID)" = fake-client-id
+check "(c) ACCOUNT_CLIENT_PRIVATE_KEY equals the generated key file's JSON (sha256 of the one-line value)" test "$(dx -u "$APP_UID" $B sh -c "tr '\0' '\n' </proc/$(api_pid $B)/environ | sed -n 's/^ACCOUNT_CLIENT_PRIVATE_KEY=//p' | tr -d '\n' | sha256sum | cut -d' ' -f1")" = "$(dx $B sh -c "tr -d '\n' </data/secrets/oidc_client_key.json | sha256sum | cut -d' ' -f1")"
+check "(c) the log says the client is configured and prints no registration block" test -n "$(docker logs $B 2>&1 | grep -F 'sign-in client configured: issuer=https://account.anoma.ly client_id=fake-client-id')" -a -z "$(docker logs $B 2>&1 | grep -F 'SIGN-IN SETUP')"
 info "(d) AUTH_ALLOWED_SUBJECTS=$(env_value $B AUTH_ALLOWED_SUBJECTS)"
 check "(d) allowed_subjects mapped to a,b" test "$(env_value $B AUTH_ALLOWED_SUBJECTS)" = a,b
 check "(e) no AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY with live SES off" test -z "$(grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)$' <<<"$BNAMES")"
@@ -587,7 +601,7 @@ done
 docker rm -f $B >/dev/null
 
 # (b) invalid public_url
-C=nm-phase2-c
+C="$PFX-c"
 write_options "$WORK/c" "$(default_options http://192.168.1.5:8787)"
 run_container $C "$WORK/c"
 CCODE=$(timeout 90 docker wait $C 2>/dev/null)
@@ -616,11 +630,38 @@ expect_init_halt "(g) public_url port 99999" "$(default_options https://a.exampl
 expect_init_halt "(g) public_url port 0" "$(default_options https://a.example:0)" 'invalid port'
 expect_init_halt "(h) allowed_subjects item with a comma" "$(default_options https://a.example | jq -c '.allowed_subjects=["ok","a,b"]')" 'item 2 contains a comma'
 expect_init_halt "(i) allowed_subjects empty item" "$(default_options https://a.example | jq -c '.allowed_subjects=["ok","   "]')" 'item 2 is empty'
+# (j) a supplied key that the app could not use must halt init with a clear reason and without echoing any of it.
+# Each bad key carries a unique marker in an extra member (or in the text itself); the logs must not contain it.
+GOODKEY=$(docker run --rm --entrypoint node "$IMAGE" /usr/lib/nightmail/oidc-key.mjs generate)
+KMARK=NMTESTMARKER7f3a91
+expect_key_halt() { # <label> <key text> <reason fixed string>
+    local code logs
+    write_options "$WORK/c" "$(default_options https://a.example | jq -c --arg k "$2" '.account_client_private_key=$k | .account_client_id="fake-client"')"
+    run_container $C "$WORK/c"
+    code=$(timeout 90 docker wait $C 2>/dev/null)
+    logs=$(docker logs $C 2>&1)
+    check "$1: container halts (exit ${code:-none})" test -n "$code" -a "${code:-0}" != 0
+    check "$1: clear error naming the option and the reason" test -n "$(grep -F 'the option account_client_private_key is not usable' <<<"$logs" | grep -F -- "$3")"
+    check "$1: the error says how to fix it (P-256 JWK members; clear the option)" has 'clear it to use the key the app generated' "$logs"
+    check "$1: nothing of the value is echoed (marker, d, x, y absent from the logs)" test -z "$(grep -F -e "$KMARK" -e "$(jq -r .d <<<"$GOODKEY")" -e "$(jq -r .x <<<"$GOODKEY")" <<<"$logs")"
+    check "$1: nothing else started" test -z "$(grep 'starting PostgreSQL' <<<"$logs")"
+    docker rm -f $C >/dev/null
+    in_data c 'rm -rf /d/* /d/.[!.]*'
+}
+expect_key_halt "(j1) kty RSA" "$(jq -c --arg m "$KMARK" '.kty="RSA" | .note=$m' <<<"$GOODKEY")" '"kty" must be "EC"'
+expect_key_halt "(j2) no kid" "$(jq -c --arg m "$KMARK" 'del(.kid) | .note=$m' <<<"$GOODKEY")" '"kid" is missing or empty'
+expect_key_halt "(j3) no d (public key only)" "$(jq -c --arg m "$KMARK" 'del(.d) | .note=$m' <<<"$GOODKEY")" '"d" is missing'
+expect_key_halt "(j4) not JSON" "this is not json $KMARK $(jq -r .d <<<"$GOODKEY")" 'it is not valid JSON'
+expect_key_halt "(j5) curve P-384" "$(jq -c --arg m "$KMARK" '.crv="P-384" | .note=$m' <<<"$GOODKEY")" '"crv" must be "P-256"'
+expect_key_halt "(j6) x is not a point on the curve" "$(jq -c --arg m "$KMARK" '.x="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" | .note=$m' <<<"$GOODKEY")" 'cannot import it as a P-256 signing key'
+expect_key_halt "(j7) a JSON array" "[\"$KMARK\"]" 'it is not a JSON object'
 check "(g) port 65535 is still accepted" docker run --rm --entrypoint bash "$IMAGE" -c 'source /usr/lib/nightmail/lib.sh; echo "{\"public_url\":\"https://a.example:65535\"}" >/tmp/o.json; NM_OPTIONS=/tmp/o.json; nm_resolve_public_url'
 
 # live SES env mapping: no network, fake keys, fake client key (JSON string, verbatim)
-E=nm-phase2-e
-KEYJSON='{"kty":"EC","crv":"P-256","x":"fakefake","y":"fakefake","d":"fakefake","kid":"fake \"kid\" \\ 1"}'
+E="$PFX-e"
+# A throwaway key generated here (the app now checks that a supplied key imports as P-256); the value stays in this
+# shell and the option file, and is never printed. Mixed-in quotes/backslashes come from the kid, to test verbatim pass-through.
+KEYJSON=$(docker run --rm --entrypoint node "$IMAGE" /usr/lib/nightmail/oidc-key.mjs generate | jq -c '.kid = "fake \"kid\" \\ 1"')
 KEYSHA=$(printf '%s' "$KEYJSON" | sha256sum | cut -d' ' -f1)
 write_options "$WORK/e" "$(jq -nc --arg k "$KEYJSON" '{public_url:"https://example.test/",account_issuer:"https://account.anoma.ly",account_client_id:"fake-client",account_client_private_key:$k,account_required_acr:"google",allowed_subjects:["s1"],enable_live_ses:true,default_ses_region:"eu-west-1",aws_access_key_id:"AKIAFAKEFAKEFAKE0000",aws_secret_access_key:"fakefakefakefakefakefakefakefakefakefake"}')"
 run_container $E "$WORK/e" --network none
@@ -642,6 +683,114 @@ check "API is up with the sign-in client configured (health ready)" test "$(dx $
 docker rm -f $E >/dev/null
 
 # ---------------------------------------------------------------------------
+section "17. sign-in client key, registration block, nightmail-keygen (container A: client id empty, public_url http://127.0.0.1:$APORT)"
+KEYFILE=/data/secrets/oidc_client_key.json
+docker cp "$HERE/oidc-check.mjs" $A:/tmp/oidc-check.mjs
+check "key file: mode 600 root:root in a 700 root:root directory" test "$(dx $A sh -c "stat -c '%a %U:%G' $KEYFILE; stat -c '%a %U:%G' /data/secrets")" = $'600 root:root\n700 root:root'
+check "key file: a single compact line of JSON" test "$(dx $A sh -c "wc -l <$KEYFILE")" = 1 -a "$(dx $A sh -c "grep -c '[[:space:]]' $KEYFILE || true")" = 0
+check "key file: valid JSON, kty=EC crv=P-256 alg=ES256 use=sig, kid = RFC 7638 thumbprint (computed here), d present" test "$(dx $A node /tmp/oidc-check.mjs facts)" = "true true true true true true"
+check "no leftover temp file next to the secrets" test -z "$(dx $A sh -c 'ls -A /data/secrets | grep "^\.new\." || true')"
+ALOGS=$(docker logs $A 2>&1)
+check "registration block printed on every start while the client id is empty (cold start, start, restart = 3)" test "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$ALOGS")" = 3
+hasf "Redirect URL ........ http://127.0.0.1:$APORT/api/auth/callback/account" "$ALOGS" && pass "block: redirect URL is the callback for the effective public_url" || fail "block: redirect URL"
+hasf "Post-logout URL ..... http://127.0.0.1:$APORT/" "$ALOGS" && pass "block: post-logout URL is the effective public_url + /" || fail "block: post-logout URL"
+for want in 'Client type .......... confidential' 'private_key_jwt, signing algorithm ES256' 'PKCE ................. S256' 'Scopes ............... openid profile email' 'code / authorization_code' 'put the client id it gives you into the app option' '"keys":['; do
+    check "block mentions: $want" hasf "$want" "$ALOGS"
+done
+check "block: the public JWK has kty crv x y kid alg use and no d" test "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$ALOGS" | tail -1 | jq -c 'keys | sort')" = '["alg","crv","kid","kty","use","x","y"]'
+RT=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
+info "signature round trip: $RT"
+check "signature round trip: a message signed with the stored PRIVATE key verifies with the PUBLIC key printed in the log" test "$RT" = "blocks=3 distinct=1 verify=true tampered=false pub_has_d=false"
+dx $A bash -c 'umask 077; node /tmp/oidc-check.mjs d >/dev/shm/dpat; node /tmp/oidc-check.mjs x >/dev/shm/xpat'
+check "positive control: the PUBLIC x member is found in the logs by the same grep (hits>=1)" test "$(docker logs $A 2>&1 | dx -i $A grep -c -F -f /dev/shm/xpat - || true)" -ge 1
+check "the private member d appears nowhere in docker logs (hits=$(docker logs $A 2>&1 | dx -i $A grep -c -F -f /dev/shm/dpat - || true))" test "$(docker logs $A 2>&1 | dx -i $A grep -c -F -f /dev/shm/dpat - || true)" = 0
+KG=$(dx -u root $A nightmail-keygen); KGRC=$?
+check "nightmail-keygen (docker exec as root): exit 0 and prints the registration block" test "$KGRC" = 0 -a "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$KG")" = 1
+check "nightmail-keygen prints the same public JWK as the log" test "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$KG")" = "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$ALOGS" | tail -1)"
+check "nightmail-keygen prints the callback URL for the effective public_url" hasf "http://127.0.0.1:$APORT/api/auth/callback/account" "$KG"
+check "nightmail-keygen output has no private member (no \"d\" member, no d value; hits=$(dx -i $A grep -c -F -f /dev/shm/dpat - <<<"$KG" || true))" test "$(dx -i $A grep -c -F -f /dev/shm/dpat - <<<"$KG" || true)" = 0 -a -z "$(grep -F '"d":' <<<"$KG")"
+check "nightmail-keygen is read-only when the key exists (key file unchanged)" test "$(dx $A sha256sum $KEYFILE)" = "$KEY_SUM_BEFORE"
+check "nightmail-keygen and nightmail-signins: mode 755, owned by root" test "$(dx $A stat -c '%a %U' /usr/local/bin/nightmail-keygen /usr/local/bin/nightmail-signins | sort -u)" = "755 root"
+check "API env is readable (sanity for the next check)" env_sanity $A
+check "client id empty: ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY are NOT in the API env" test -z "$(env_names $A | grep -E '^ACCOUNT_CLIENT_(ID|PRIVATE_KEY)$')"
+dx $A rm -f /dev/shm/dpat /dev/shm/xpat
+# keygen creates the key like init if it is missing (a scratch container without a start)
+mkdir -p "$WORK/h"
+K=$(docker run --rm --entrypoint bash -v "$WORK/h:/data" "$IMAGE" -c 'mkdir -p /data/secrets && chmod 700 /data/secrets && echo "{\"public_url\":\"https://k.example\"}" >/data/options.json && nightmail-keygen >/tmp/o.txt; echo "rc=$? $(stat -c %a /data/secrets/oidc_client_key.json) $(grep -c "k.example/api/auth/callback/account" /tmp/o.txt)"; node /usr/lib/nightmail/oidc-key.mjs validate </data/secrets/oidc_client_key.json && echo valid; rm -rf /data/secrets /data/options.json')
+check "nightmail-keygen creates a missing key like init (0600, valid) and prints a block for the options' public_url (got: $(tr '\n' ' ' <<<"$K"))" test "$K" = $'rc=0 600 1\nvalid'
+
+# ---------------------------------------------------------------------------
+section "18. signin-watch and nightmail-signins (container A, default 10 s polling)"
+# busybox ps cuts the user column to 8 characters
+check "the watcher runs as nightmail" has '^nightmai.* bash -c source /usr/lib/nightmail/lib.sh; nm_signin_watch' "$(dx $A ps -o user,args)"
+KEY_SUM_18=$(dx $A sha256sum $KEYFILE)
+psql_pg() { dx -i "$1" s6-setuidgid postgres psql -h /run/postgresql -d nightmail -X -q -v ON_ERROR_STOP=1 -f -; }
+LOG_FROM=$(docker logs $A 2>&1 | wc -l)
+T0=$(now)
+psql_pg $A <<'SQL'
+INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES
+ ('https://issuer.test','sub-refused-t1','refused-t1@example.test','Refused Person','not_approved'),
+ ('https://issuer.test','sub-admitted-t1','ok1@example.test','Admitted One','signed_in:subject'),
+ ('https://issuer.test','sub-admitted-t2','ok2@example.test','Admitted Two','signed_in'),
+ ('https://issuer.test',E'sub-hostile-t1\n[nightmail] FORGED subject=x',E'evil\r\nmail@example.test',
+   E'Eve\n[nightmail] FORGED LINE\r\x1b[31mRED\x1b]0;title\x07\u202eevil\u2066x\u2069\u2028y\u2029z\x7f\u0085\ttab' || repeat('A',500),'not_approved'),
+ ('https://issuer.test','sub-long-t1-' || repeat('S',300),NULL,'','method_required');
+SQL
+if wait_for_log $A "$LOG_FROM" 'subject=sub-refused-t1' 25; then
+    pass "a refused row was logged $(since "$T0")s after insertion (limit 25 s)"
+else
+    fail "refused row not logged within 25 s"
+fi
+wait_for_log $A "$LOG_FROM" 'subject=sub-long-t1-' 5
+W=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM + 1))")
+REFUSED=$(grep -a 'sign-in REFUSED' <<<"$W")
+R1=$(grep -a 'subject=sub-refused-t1' <<<"$W")
+check "refused row: exactly ONE line, with outcome, attempts, subject, email, name and the allowed_subjects instruction" test "$(grep -c . <<<"$R1")" = 1 -a -n "$(grep -F '[nightmail] sign-in REFUSED (not_approved, attempts=1, last=' <<<"$R1" | grep -F 'subject=sub-refused-t1 email=refused-t1@example.test name=Refused Person. To allow this person, add the subject to the app option "allowed_subjects" and restart the app.')"
+check "admitted rows (signed_in:subject and plain signed_in) are NOT logged" test -z "$(grep -a -e 'sub-admitted-t1' -e 'sub-admitted-t2' <<<"$W")"
+HL=$(grep -a 'sub-hostile-t1' <<<"$W")
+check "hostile row: exactly one line" test "$(grep -c . <<<"$HL")" = 1
+check "hostile row: control characters, bidi and separators became '?' (exact expected text)" hasf 'subject=sub-hostile-t1?[nightmail] FORGED subject=x email=evil??mail@example.test name=Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA' "$HL"
+check "no line of the log starts with a forged [nightmail] FORGED marker" test "$(grep -a -c '^\[nightmail\] FORGED' <<<"$W")" = 0
+check "detector control: the control-character grep does flag a sample with ESC (1) and a bidi override (1)" test "$(printf 'a\033b\n' | LC_ALL=C grep -c -P '[\x01-\x1f\x7f]')$(printf 'a\xe2\x80\xaeb\n' | LC_ALL=C grep -c -P '\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]')" = 11
+check "no REFUSED line contains a control character, C1, line/paragraph separator or bidi override/isolate" test "$(LC_ALL=C grep -a -c -P '[\x01-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]|\xd8\x9c' <<<"$REFUSED")" = 0
+NAMEFIELD=$(sed -n 's/.* name=\(.*\)\. To allow this person.*/\1/p' <<<"$HL")
+check "hostile name capped at 120 characters plus '...' (length ${#NAMEFIELD})" test "${#NAMEFIELD}" = 123 -a "${NAMEFIELD: -3}" = '...'
+LONG=$(grep -a 'subject=sub-long-t1-' <<<"$W")
+SUBFIELD=$(sed -n 's/.* subject=\([^ ]*\) email=.*/\1/p' <<<"$LONG")
+check "long subject capped at 120 characters plus '...' (length ${#SUBFIELD}); empty email/name shown as '-'; method_required advice differs" test "${#SUBFIELD}" = 123 -a -n "$(grep -F 'email=- name=-. The sign-in did not use a method' <<<"$LONG")"
+# an update logs again; an unchanged row does not repeat
+LOG_FROM2=$(docker logs $A 2>&1 | wc -l)
+psql_pg $A <<<"UPDATE nightmail_signin_attempts SET attempts = attempts + 1, last_at = now() WHERE subject = 'sub-refused-t1'"
+check "attempts 1 -> 2 is logged again within 25 s" wait_for_log $A "$LOG_FROM2" 'attempts=2' 25
+sleep 12
+W=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM + 1))")
+check "after two more polls nothing repeated: refused-t1 logged exactly twice (attempts=1, attempts=2), hostile once, long once" test "$(grep -a -c 'subject=sub-refused-t1' <<<"$W")$(grep -a -c 'subject=sub-hostile-t1' <<<"$W")$(grep -a -c 'subject=sub-long-t1-' <<<"$W")" = 211
+check "no watcher warning during all that" test -z "$(grep -a 'signin-watch: cannot read\|signin-watch: the sign-in table' <<<"$W")"
+# the table
+SO=$(dx $A nightmail-signins); SORC=$?
+check "nightmail-signins: exit 0, header lists last_at, outcome, attempts, subject, email, name, issuer" test "$SORC" = 0 -a -n "$(grep -E '^ +last_at +\| +outcome +\| +attempts +\| +subject +\| +email +\| +name +\| +issuer' <<<"$SO")"
+check "nightmail-signins: lists refused AND admitted rows (outcomes not_approved, signed_in:subject, signed_in, method_required)" test "$(grep -c -E '\| (not_approved|signed_in:subject|signed_in|method_required) +\|' <<<"$SO")" = 5
+HROW=$(grep -F 'sub-hostile-t1' <<<"$SO")
+check "nightmail-signins: hostile row sanitized like the watcher (same expected texts; columns are padded)" test "$(grep -c . <<<"$HROW")" = 1 -a -n "$(grep -F 'sub-hostile-t1?[nightmail] FORGED subject=x ' <<<"$HROW" | grep -F '| evil??mail@example.test ' | grep -F '| Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA')"
+check "nightmail-signins: hostile name capped to 120 characters plus '...' (123)" test "$(grep -F 'sub-hostile-t1' <<<"$SO" | awk -F'|' '{gsub(/^ +| +$/, "", $6); print length($6)}')" = 123
+check "nightmail-signins: no control character or bidi override, no forged line" test "$(LC_ALL=C grep -a -c -P '[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]|\xd8\x9c' <<<"$SO")" = 0 -a "$(grep -a -c '^\[nightmail\] FORGED' <<<"$SO")" = 0
+check "nightmail-signins 1 works; the first table also ends with the row count" test "$(dx $A nightmail-signins 1 | grep -c 'sub-refused-t1')" = 1 -a -n "$(grep -F '(5 rows)' <<<"$SO")"
+dx $A nightmail-signins abc >/dev/null 2>&1; BADRC=$?
+check "nightmail-signins abc: usage error, exit 2" test "$BADRC" = 2
+# restart: the recent refusals are listed once
+LOG_FROM3=$(docker logs $A 2>&1 | wc -l)
+docker restart -t 60 $A >/dev/null
+wait_ready $APORT 120 >/dev/null
+check "after a restart the watcher states the count of recent refusals" wait_for_log $A "$LOG_FROM3" 'signin-watch: 3 refused sign-in(s) in the last 24 h' 30
+sleep 12
+W3=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM3 + 1))")
+check "after a restart the 3 refusals are each listed exactly once (and no admitted row)" test "$(grep -a -c 'sign-in REFUSED' <<<"$W3")" = 3 -a -z "$(grep -a 'sub-admitted' <<<"$W3")"
+check "restart: registration block printed again (4 starts)" test "$(docker logs $A 2>&1 | grep -c 'SIGN-IN SETUP: register this client')" = 4
+check "restart: OIDC key file byte-identical" test "$(dx $A sha256sum $KEYFILE)" = "$KEY_SUM_18"
+RT2=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
+check "restart: all 4 printed public keys are the same key and verify against the private key ($RT2)" test "$RT2" = "blocks=4 distinct=1 verify=true tampered=false pub_has_d=false"
+
+# ---------------------------------------------------------------------------
 section "12. init idempotence, ownership repair, Postgres major-version guard"
 snap() { dx $A sh -c 'stat -c "%n %U:%G %a %Y %s" /data/secrets /data/secrets/* /data/garage/garage.toml /data/postgres/pg_hba.conf /data/postgres/postgresql.conf | sort'; }
 BEFORE=$(snap)
@@ -655,7 +804,7 @@ check "init repaired ownership (postgres, garage, garage.toml root:garage)" test
 docker stop -t 60 $A >/dev/null
 in_data a 'echo 16 >/d/postgres/PG_VERSION'
 CONF_SUM=$(in_data a 'sha256sum /d/postgres/postgresql.conf')
-C=nm-phase2-c
+C="$PFX-c"
 run_container $C "$WORK/a"
 CCODE=$(timeout 60 docker wait $C 2>/dev/null)
 CLOGS=$(docker logs $C 2>&1)
@@ -670,7 +819,7 @@ docker rm -f $C >/dev/null
 section "13. first start from an interrupted state, traced: no secret in any argv"
 # A junk scratch cluster that already has a PG_VERSION and an empty pre-created /data/postgres.
 # The container runs with the exec-trace shims first on PATH (first start AND an api restart are traced).
-F=nm-phase2-f
+F="$PFX-f"
 make_trace_shims "$WORK/shims-trace"
 mkdir -p "$WORK/f/postgres" "$WORK/f/postgres.initdb"
 echo 17 >"$WORK/f/postgres.initdb/PG_VERSION"
@@ -683,6 +832,7 @@ trace_control $F "$SENT"
 TRACE=$(trace_check $F 0 "$SENT")
 SEEN=$(sed -n 's/^binaries //p' <<<"$TRACE")
 info "first start, traced binaries: $SEEN"
+check "the OIDC private key (whole JSON and its d member) is among the compared secrets and in no traced argv (key file present: $(dx $F sh -c 'test -s /data/secrets/oidc_client_key.json && echo yes || echo no'))" test "$(dx $F sh -c 'test -s /data/secrets/oidc_client_key.json && echo yes')" = yes -a -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
 # Service-specific records. Each pattern pins a binary AND the arguments the product passes to it, counted
 # with trace_count, which skips the sentinel control records and (through dx) never sees the suite's own execs.
 # A product call that dodges the shims (an absolute path, another binary) leaves its record missing here.
@@ -699,6 +849,15 @@ tcheck "first start" 0 "$SENT" "curl -K - (S3 key import, config on stdin)" '^cu
 tcheck "first start" 0 "$SENT" "node migrate.js" '^node /opt/nightmail/dist/migrate\.js$'
 tcheck "first start" 0 "$SENT" "node server.js" '^node /opt/nightmail/dist/server\.js$'
 tcheck "first start" 0 "$SENT" "node runner.js" '^node /opt/nightmail/dist/runner\.js$'
+tcheck "first start" 0 "$SENT" "node oidc-key generate (first start creates the client key)" '^node /usr/lib/nightmail/oidc-key\.mjs generate$'
+tcheck "first start" 0 "$SENT" "node oidc-key validate" '^node /usr/lib/nightmail/oidc-key\.mjs validate$'
+tcheck "first start" 0 "$SENT" "node oidc-key public (registration block; the key goes in on stdin)" '^node /usr/lib/nightmail/oidc-key\.mjs public$'
+# The watcher starts polling about a second after the ready marker; wait for its first psql record.
+for _ in $(seq 1 30); do
+    [[ $(trace_count $F 0 "$SENT" '^psql -X -q -h 127\.0\.0\.1 -p 5432 -U nightmail -d nightmail -A -t -F') -ge 1 ]] && break
+    sleep 0.5
+done
+tcheck "first start" 0 "$SENT" "signin-watch polling as the app role over loopback TCP (no connection string, no password argument)" '^psql -X -q -h 127\.0\.0\.1 -p 5432 -U nightmail -d nightmail -A -t -F'
 tcheck "first start" 0 "$SENT" "jq (options)" '^jq '
 check "positive control: $CONTROL_RECORDS sentinel records (psql, wrapper+psql, wrapper+garage) were traced (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = "$CONTROL_RECORDS"
 check "first start (initdb, role, key import, migrate): no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
@@ -755,7 +914,7 @@ docker rm -f $F >/dev/null
 
 # ---------------------------------------------------------------------------
 section "15. initdb interrupted after it wrote PG_VERSION (test-only initdb shim), then the same volume restarts"
-G=nm-phase2-g
+G="$PFX-g"
 mkdir -p "$WORK/shims-initdb"
 cat >"$WORK/shims-initdb/initdb" <<'SHIM'
 #!/bin/sh
@@ -806,6 +965,63 @@ docker cp "$HERE/s3-smoke.mjs" $G:/tmp/s3-smoke.mjs
 check "recovery: the SDK works with the new key (Put/Get/List/Delete)" run_in_app_env $G /tmp/s3-smoke.mjs
 check "recovery: an object stored before the deletion is still readable" run_in_app_env $G /tmp/s3-smoke.mjs check-marker
 docker rm -f $G >/dev/null
+
+# ---------------------------------------------------------------------------
+section "19. signin-watch resilience, and the ordered shutdown now includes the watcher (container H, fast polling)"
+H="$PFX-h"
+write_options "$WORK/h" "$(default_options http://127.0.0.1:8787)"
+# NM_SIGNIN_INTERVAL: 2 s polls. NM_APP_STOP_WAIT + S6_SERVICES_GRACETIME: a short stop wait so the stopped-watcher test is quick.
+run_container $H "$WORK/h" -e NM_SIGNIN_INTERVAL=2 -e NM_APP_STOP_WAIT=6 -e S6_SERVICES_GRACETIME=12000
+check "H becomes ready" ready_inside $H 120
+# (a) the table is missing (renamed): wait once, no spam; the CLI says so clearly
+LOG_FROM=$(docker logs $H 2>&1 | wc -l)
+psql_pg $H <<<'ALTER TABLE nightmail_signin_attempts RENAME TO nm_tmp_signins'
+check "missing table: the watcher logs 'does not exist yet; waiting' once it notices" wait_for_log $H "$LOG_FROM" 'signin-watch: the sign-in table does not exist yet; waiting' 15
+sleep 7
+check "missing table: logged exactly once over several polls (no spam)" test "$(docker logs $H 2>&1 | tail -n +"$((LOG_FROM + 1))" | grep -c 'the sign-in table does not exist yet')" = 1
+NS=$(dx $H nightmail-signins 2>&1); NSRC=$?
+check "missing table: nightmail-signins exits 1 with a clear message (exit $NSRC)" test "$NSRC" = 1 -a -n "$(grep -F 'the table nightmail_signin_attempts does not exist yet' <<<"$NS")"
+psql_pg $H <<<'ALTER TABLE nm_tmp_signins RENAME TO nightmail_signin_attempts'
+# (b) Postgres stops answering (SIGSTOP on the postmaster): one warning at most per minute, then it recovers
+PM=$(dx $H sh -c 'head -1 /data/postgres/postmaster.pid')
+LOG_FROM=$(docker logs $H 2>&1 | wc -l)
+dx $H kill -STOP "$PM"
+sleep 10
+dx $H kill -CONT "$PM"
+W=$(docker logs $H 2>&1 | tail -n +"$((LOG_FROM + 1))")
+check "Postgres unreachable for ~10 s (3 s connect timeout, 2 s polls): exactly one watcher warning" test "$(grep -a -c 'WARNING: signin-watch: cannot read the sign-in table' <<<"$W")" = 1
+check "the watcher is still alive afterwards" dx $H sh -c 'kill -0 "$(cat /run/nightmail/signin-watch.pid)"'
+check "app healthy again after the pause" ready_inside $H 60
+LOG_FROM=$(docker logs $H 2>&1 | wc -l)
+psql_pg $H <<<"INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES ('https://issuer.test','sub-after-outage','a@example.test','After Outage','not_approved')"
+check "after the outage a new refused row is logged within 15 s" wait_for_log $H "$LOG_FROM" 'subject=sub-after-outage' 15
+# (c) the watcher exits at once on TERM (s6 restarts it afterwards)
+WPID=$(dx $H cat /run/nightmail/signin-watch.pid)
+check "watcher pid file points at a live process" dx $H kill -0 "$WPID"
+T0=$(now)
+dx $H sh -c "kill -TERM $WPID; for i in \$(seq 1 50); do kill -0 $WPID 2>/dev/null || exit 0; sleep 0.1; done; exit 1"
+TERM_RC=$?
+check "TERM stops the watcher within 5 s (rc=$TERM_RC, $(since "$T0")s)" test "$TERM_RC" = 0
+for _ in $(seq 1 30); do
+    NEWPID=$(dx $H cat /run/nightmail/signin-watch.pid)
+    [[ $NEWPID != "$WPID" ]] && dx $H kill -0 "$NEWPID" 2>/dev/null && break
+    sleep 0.5
+done
+check "s6 restarted the watcher (new pid)" test "$NEWPID" != "$WPID"
+# (d) shutdown order: Postgres and Garage wait for every database client. A stand-in client that ignores TERM
+# (a long sleep recorded as the watcher's pid; s6 even sends SIGCONT after TERM, so a stopped process cannot stand in)
+# must be waited for, up to NM_APP_STOP_WAIT, and named in the warning.
+SLEEPER=$(dx $H sh -c 'sleep 120 >/dev/null 2>&1 & echo $!')
+dx $H sh -c "printf %s $SLEEPER >/run/nightmail/signin-watch.pid"
+T0=$(now)
+docker stop -t 60 $H >/dev/null
+info "docker stop with a stand-in database client that ignores TERM took $(since "$T0")s"
+HLOGS=$(docker logs $H 2>&1)
+check "Postgres wrapper waited for the signin-watch client: 'still running after 6s: signin-watch' (API and worker are not in the list)" has 'WARNING: still running after 6s: signin-watch ; sending SIGINT anyway' "$HLOGS"
+check "Garage wrapper waited for it too" has 'WARNING: still running after 6s: signin-watch ; sending SIGTERM anyway' "$HLOGS"
+check "Postgres still shut down cleanly" has 'database system is shut down' "$HLOGS"
+check "the watcher was waited for before Postgres was signalled: no 'terminating connection' / pool error" test -z "$(grep -E 'terminating connection due to administrator command|POSTGRES_POOL_ERROR' <<<"$HLOGS")"
+docker rm -f $H >/dev/null
 
 # ---------------------------------------------------------------------------
 section "summary"
