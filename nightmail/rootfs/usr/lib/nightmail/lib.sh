@@ -19,6 +19,17 @@ nm_log()  { printf '[nightmail] %s\n' "$*"; }
 nm_warn() { printf '[nightmail] WARNING: %s\n' "$*"; }
 nm_err()  { printf '[nightmail] ERROR: %s\n' "$*" >&2; }
 
+# nm_positive_int <NAME> <default>: NAME (from the environment) must be a whole number >= 1, else it
+# becomes the default, with a warning. A 0 or garbage would otherwise hot-loop a poller.
+nm_positive_int() {
+    local name=$1 value=${!1-}
+    if [[ -z $value ]]; then printf -v "$name" '%s' "$2"; return 0; fi
+    if [[ $value =~ ^[0-9]{1,6}$ ]] && (( 10#$value >= 1 )); then printf -v "$name" '%s' "$((10#$value))"; return 0; fi
+    value=${value:0:30}
+    nm_warn "$name='${value//[^[:print:]]/?}' is not a whole number of 1 or more; using $2"
+    printf -v "$name" '%s' "$2"
+}
+
 # ---------------------------------------------------------------------------
 # Options
 # ---------------------------------------------------------------------------
@@ -107,11 +118,12 @@ nm_secret() { cat "$NM_SECRETS/$1"; }
 
 nm_oidc_key() { node "$NM_LIB/oidc-key.mjs" "$@"; }
 
-# Generated once, never replaced. Written like the other secrets: temp file in
-# the same directory, mode 0600, flushed, renamed.
+# Generated once, never replaced: ANY existing file (even an empty or broken one) is left
+# alone, because the issuer holds the matching public key. Written like the other secrets:
+# temp file in the same directory, mode 0600, flushed, renamed.
 nm_oidc_ensure_key() {
     local tmp
-    [[ -s $NM_OIDC_KEY ]] && return 0
+    [[ -e $NM_OIDC_KEY ]] && return 0
     [[ -d $NM_SECRETS ]] || { nm_err "$NM_SECRETS does not exist"; return 1; }
     tmp=$(umask 077 && mktemp "$NM_SECRETS/.new.XXXXXX")
     if ! { nm_oidc_key generate >"$tmp" && nm_oidc_key validate <"$tmp"; } 2>/dev/null; then
@@ -140,15 +152,30 @@ nm_oidc_check_key() {
     err=$(nm_oidc_key_json | nm_oidc_key validate 2>&1) || { printf '%s' "${err:-there is no key}"; return 1; }
 }
 
+# nm_oidc_file_problem: prints why the stored key file cannot be used (never any of its
+# content) and returns 1; returns 0 when it is a usable key or does not exist.
+nm_oidc_file_problem() {
+    local why
+    [[ -e $NM_OIDC_KEY ]] || return 0
+    if [[ ! -s $NM_OIDC_KEY ]]; then why='the file is empty'
+    elif why=$(nm_oidc_key validate <"$NM_OIDC_KEY" 2>&1); then return 0
+    fi
+    printf 'the stored sign-in key %s is not a valid P-256 private JWK (%s). Restore it from a backup of /data/secrets, or delete the file to generate a NEW key (you must then register the new public key with your issuer). The file was not touched.' "$NM_OIDC_KEY" "$why"
+    return 1
+}
+
 nm_oidc_public_jwk() { nm_oidc_key_json | nm_oidc_key public; }
 
 # nm_cli_keygen: nightmail-keygen. Same public_url and key as the services use.
 nm_cli_keygen() {
+    local problem
     nm_resolve_public_url || { nm_err "$NM_PUBLIC_URL_ERROR"; return 1; }
     if [[ -z $(nm_opt account_client_private_key) ]]; then
         nm_oidc_ensure_key || return 1
+        problem=$(nm_oidc_file_problem) || { nm_err "$problem"; return 1; }
+    else
+        problem=$(nm_oidc_check_key) || { nm_err "the option account_client_private_key is not usable: $problem"; return 1; }
     fi
-    nm_oidc_check_key >/dev/null || { nm_err "the OIDC client key is not usable: $(nm_oidc_check_key || true)"; return 1; }
     nm_print_registration
 }
 
@@ -158,6 +185,10 @@ nm_print_registration() {
     local pub
     pub=$(nm_oidc_public_jwk) || { nm_err "could not read the OIDC client key"; return 1; }
     nm_log "=================== SIGN-IN SETUP: register this client with your OIDC issuer ==================="
+    if (( NM_PUBLIC_URL_FALLBACK )); then
+        nm_log "NOTE: public_url is not set, so the URLs below are the local fallback $NM_PUBLIC_URL and will not work"
+        nm_log "for a real issuer. Set the option public_url to the https address you serve Nightmail on and restart first."
+    fi
     nm_log "Issuer ............... $(nm_opt account_issuer)"
     nm_log "Client type .......... confidential"
     nm_log "Redirect URL ........ $NM_PUBLIC_URL/api/auth/callback/account"
@@ -166,6 +197,9 @@ nm_print_registration() {
     nm_log "PKCE ................. S256"
     nm_log "Scopes ............... openid profile email"
     nm_log "Response / grant ..... code / authorization_code"
+    nm_log "ID token signing alg . ES256"
+    nm_log "(if your issuer signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer)"
+    nm_log "(pushed authorization requests, and DPoP with ES256, are used automatically when the issuer advertises them; nothing to set)"
     nm_log "Public key (JWK), one line:"
     nm_log "$pub"
     nm_log "Public key as a JWKS (if the issuer asks for a key set):"
@@ -283,7 +317,7 @@ nm_wait_for() {
 # stop signal wait (bounded) until every database client has exited first.
 # ---------------------------------------------------------------------------
 
-NM_APP_STOP_WAIT=${NM_APP_STOP_WAIT:-25} # seconds; must stay below S6_SERVICES_GRACETIME (tests override it)
+nm_positive_int NM_APP_STOP_WAIT 25 # seconds; must stay below S6_SERVICES_GRACETIME (tests override it)
 NM_DB_CLIENTS=(api worker signin-watch)  # everything that talks to Postgres
 
 # Services record their pid (the script execs, so the pid is unchanged).

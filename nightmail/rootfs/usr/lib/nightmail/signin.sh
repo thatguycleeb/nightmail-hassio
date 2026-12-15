@@ -6,37 +6,53 @@
 # it is untrusted. It is sanitized once, in SQL, before it ever reaches a shell
 # variable, a log line or a terminal.
 
-NM_SIGNIN_INTERVAL=${NM_SIGNIN_INTERVAL:-10}   # seconds between polls
+nm_positive_int NM_SIGNIN_INTERVAL 10          # seconds between polls
 NM_SIGNIN_WINDOW_HOURS=24
 NM_SIGNIN_STARTUP_MAX=20
-NM_SIGNIN_FIELD_MAX=120
+NM_SIGNIN_FIELD_MAX=120                         # cap for every field but the subject
+NM_SIGNIN_SUBJECT_MAX=1024                      # OIDC subjects are at most 255 characters; the user copies this one
 NM_US=$'\x1f'                                   # field separator: a control character, so it cannot occur in sanitized data
 
-# Replaced by '?': C0 controls (incl. TAB, LF, CR, ESC), DEL, C1 controls, the Unicode line and
-# paragraph separators, and the bidirectional marks, overrides, embeddings and isolates.
-NM_SIGNIN_BAD_CHARS='[\u0001-\u001f\u007f-\u009f؜‎‏  ‪-‮⁦-⁩]'
+# Replaced by '?' (written as ASCII escapes for the Postgres regex engine, which has no \p classes):
+# C0 controls (incl. TAB, LF, CR, ESC), DEL, C1 controls, and characters that print as nothing or
+# reorder/hide text: soft hyphen, combining grapheme joiner, bidi marks/embeddings/overrides/isolates,
+# Hangul and Mongolian fillers/selectors, zero-width and word-joiner/invisible-operator characters,
+# line/paragraph separators, variation selectors (and the supplement), BOM, Halfwidth Hangul filler,
+# interlinear annotation marks, and the Unicode TAG block (which can carry hidden ASCII text).
+NM_SIGNIN_BAD_CHARS='[\u0001-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]'
 
-# nm_sql_clean <column>: SQL for one sanitized text column: NULL or empty -> '-',
-# bad characters -> '?', longer than the cap -> first N characters plus '...'.
-# Only NM_SIGNIN_FIELD_MAX+1 characters are ever looked at.
+# nm_sql_clean <column> [max]: SQL for one sanitized text column: NULL or empty -> '-', bad
+# characters -> '?', longer than the cap -> first max characters plus '...'. Only max+1
+# characters are ever looked at. (No regex repetition: Postgres limits {n} to 255.)
 nm_sql_clean() {
-    local max=$NM_SIGNIN_FIELD_MAX
-    printf "regexp_replace(regexp_replace(left(coalesce(nullif(%s, ''), '-'), %d), '%s', '?', 'g'), '^(.{%d}).+\$', '\\\\1...')" \
-        "$1" "$((max + 1))" "$NM_SIGNIN_BAD_CHARS" "$max"
+    local max=${2:-$NM_SIGNIN_FIELD_MAX} r
+    r="regexp_replace(left(coalesce(nullif($1, ''), '-'), $((max + 1))), '$NM_SIGNIN_BAD_CHARS', '?', 'g')"
+    printf "(left(%s, %d) || CASE WHEN char_length(%s) > %d THEN '...' ELSE '' END)" "$r" "$max" "$r" "$max"
 }
 
 # nm_signin_sql <rows|table> <hours> <limit> <refused-only 0|1>
-# "rows" prepends a key column (md5 of the raw issuer+subject) for change detection.
-# Refused = every outcome except signed_in and signed_in:<how> (admitted sign-ins).
+# "rows" prepends a key column (md5 of the raw issuer+subject) and appends the subject-altered flag and
+# first_at (change detection; a row pruned and recreated has a new first_at). The "table" form marks an
+# altered subject inside its cell. Admitted = outcome starts with signed_in, exactly as upstream decides
+# (account-login.js: outcome.startsWith('signed_in')); everything else is a refusal.
 nm_signin_sql() {
-    local kind=$1 hours=$2 limit=$3 refused=$4 key='' filter=''
-    if [[ $kind == rows ]]; then key="md5(issuer || chr(31) || subject), "; fi
-    if (( refused )); then filter="AND outcome !~ '^signed_in(:|\$)'"; fi
+    local kind=$1 hours=$2 limit=$3 refused=$4 key='' filter='' subject tail=''
+    local subject_clean altered
+    subject_clean=$(nm_sql_clean subject "$NM_SIGNIN_SUBJECT_MAX")
+    altered="$subject_clean IS DISTINCT FROM subject"
+    subject=$subject_clean
+    if [[ $kind == rows ]]; then
+        key="md5(issuer || chr(31) || subject), "
+        tail=", ($altered)::text AS altered, to_char(first_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS') AS first"
+    else
+        subject="$subject_clean || CASE WHEN $altered THEN ' [ALTERED: do not copy]' ELSE '' END"
+    fi
+    if (( refused )); then filter="AND outcome !~ '^signed_in'"; fi
     cat <<SQL
 SELECT ${key}to_char(last_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_at,
   $(nm_sql_clean outcome) AS outcome, attempts,
-  $(nm_sql_clean subject) AS subject, $(nm_sql_clean email) AS email,
-  $(nm_sql_clean name) AS name, $(nm_sql_clean issuer) AS issuer
+  $subject AS subject, $(nm_sql_clean email) AS email,
+  $(nm_sql_clean name) AS name, $(nm_sql_clean issuer) AS issuer$tail
 FROM nightmail_signin_attempts
 WHERE last_at > now() - make_interval(hours => $hours) $filter
 ORDER BY nightmail_signin_attempts.last_at DESC, nightmail_signin_attempts.subject
@@ -56,7 +72,7 @@ nm_signin_psql() {
 # ---------------------------------------------------------------------------
 nm_cli_signins() {
     local hours=${1:-24} sql out err errfile rc=0
-    if [[ ! $hours =~ ^[0-9]{1,4}$ ]] || (( 10#$hours < 1 )); then
+    if (( $# > 1 )) || [[ ! $hours =~ ^[0-9]{1,4}$ ]] || (( 10#$hours < 1 )); then
         nm_err "usage: nightmail-signins [HOURS]   (HOURS is a whole number from 1 to 9999, default 24)"
         return 2
     fi
@@ -78,6 +94,9 @@ nm_cli_signins() {
     fi
     printf 'Sign-in attempts in the last %d h (UTC, newest first, at most 200). Outcomes "signed_in..." were admitted; add the subject of a refused person to the option allowed_subjects.\n' "$((10#$hours))"
     printf '%s\n' "$out"
+    if [[ $out == *'[ALTERED: do not copy]'* ]]; then
+        printf 'Subjects marked [ALTERED: do not copy] were changed for display (invisible or control characters replaced by ?, or cut short). Look up the exact subject at your issuer.\n'
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -115,26 +134,27 @@ nm_signin_fetch() {
 }
 
 # nm_signin_log_row <fields...>: one log line for one refused sign-in.
-nm_signin_log_row() { # key last_at outcome attempts subject email name issuer
-    local outcome=$3 attempts=$4 advice
+nm_signin_log_row() { # key last outcome attempts subject email name issuer altered
+    local outcome=$3 attempts=$4 advice note=''
     advice='To allow this person, add the subject to the app option "allowed_subjects" and restart the app.'
     if [[ $outcome == method_required ]]; then
         advice='The sign-in did not use a method that the option "account_required_acr" accepts; adding the subject does not help.'
     fi
-    nm_log "sign-in REFUSED ($outcome, attempts=$attempts, last=$2): subject=$5 email=$6 name=$7. $advice"
+    if [[ ${9-} == true ]]; then note=' (subject altered for display: do NOT copy it; look up the exact value at your issuer)'; fi
+    nm_log "sign-in REFUSED ($outcome, attempts=$attempts, last=$2): subject=$5$note issuer=$8 email=$6 name=$7. $advice"
 }
 
 # nm_signin_handle <startup 0|1>: log the rows in NM_SIGNIN_ROWS that are new or changed.
 # Rows arrive newest first. At startup the newest few are listed, the rest only remembered;
 # afterwards changes are logged oldest first so the log reads in order.
 nm_signin_handle() {
-    local startup=$1 line key last outcome attempts subject email name issuer sig i shown=0 total=0
+    local startup=$1 line key last outcome attempts subject email name issuer altered first sig i shown=0 total=0
     local -a lines=() todo=()
     if [[ -n $NM_SIGNIN_ROWS ]]; then mapfile -t lines <<<"$NM_SIGNIN_ROWS"; fi
     for line in "${lines[@]}"; do
-        IFS=$NM_US read -r key last outcome attempts subject email name issuer <<<"$line"
-        [[ $key =~ ^[0-9a-f]{32}$ && $attempts =~ ^[0-9]+$ ]] || continue
-        sig="$attempts|$outcome"
+        IFS=$NM_US read -r key last outcome attempts subject email name issuer altered first <<<"$line"
+        [[ $key =~ ^[0-9a-f]{32}$ && $attempts =~ ^[0-9]+$ && $first =~ ^[0-9]+$ ]] || continue
+        sig="$attempts|$outcome|$first"
         total=$((total + 1))
         if [[ ${NM_SEEN[$key]-} != "$sig" ]]; then todo+=("$line"); fi
         NM_SEEN[$key]=$sig
@@ -143,16 +163,16 @@ nm_signin_handle() {
         nm_log "signin-watch: $total refused sign-in(s) in the last ${NM_SIGNIN_WINDOW_HOURS} h (newest first, at most $NM_SIGNIN_STARTUP_MAX listed); new ones are logged here within ${NM_SIGNIN_INTERVAL}s"
         for line in "${todo[@]}"; do
             (( shown >= NM_SIGNIN_STARTUP_MAX )) && break
-            IFS=$NM_US read -r key last outcome attempts subject email name issuer <<<"$line"
-            nm_signin_log_row "$key" "$last" "$outcome" "$attempts" "$subject" "$email" "$name" "$issuer"
+            IFS=$NM_US read -r key last outcome attempts subject email name issuer altered first <<<"$line"
+            nm_signin_log_row "$key" "$last" "$outcome" "$attempts" "$subject" "$email" "$name" "$issuer" "$altered"
             shown=$((shown + 1))
         done
         if (( total > shown )); then nm_log "signin-watch: $((total - shown)) older refusal(s) not listed; run nightmail-signins to see all"; fi
         return 0
     fi
     for ((i = ${#todo[@]} - 1; i >= 0; i--)); do
-        IFS=$NM_US read -r key last outcome attempts subject email name issuer <<<"${todo[$i]}"
-        nm_signin_log_row "$key" "$last" "$outcome" "$attempts" "$subject" "$email" "$name" "$issuer"
+        IFS=$NM_US read -r key last outcome attempts subject email name issuer altered first <<<"${todo[$i]}"
+        nm_signin_log_row "$key" "$last" "$outcome" "$attempts" "$subject" "$email" "$name" "$issuer" "$altered"
     done
 }
 
