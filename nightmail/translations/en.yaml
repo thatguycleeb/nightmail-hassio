@@ -1,0 +1,70 @@
+---
+configuration:
+  public_url:
+    name: Public URL
+    description: >-
+      The https address you use in the browser, origin only, for example
+      https://mail.example.com (no path). Must be https unless it is
+      localhost. Empty falls back to http://127.0.0.1:8787 and sign-in will
+      not work.
+  account_issuer:
+    name: OIDC issuer
+    description: >-
+      Address of the OIDC sign-in provider (https). Default is the issuer
+      Nightmail's authors host; whether it accepts a self-hosted client is
+      unknown, so most people will enter their own issuer here.
+  account_client_id:
+    name: OIDC client ID
+    description: >-
+      The client ID your issuer gave you for this app. Leave empty on the first
+      start; the Log tab then prints what to register. Sign-in does not work
+      until this is set.
+  account_client_private_key:
+    name: OIDC client private key (normally empty)
+    description: >-
+      Leave empty: the app generates its own key and prints only the public
+      half. Set it only to restore an old key (one JSON P-256 private JWK with
+      a kid). Home Assistant may check a hash prefix of this value against an
+      online breached-password service.
+  account_required_acr:
+    name: Required sign-in method (acr)
+    description: >-
+      Optional. One or more acr values separated by spaces; a sign-in whose ID
+      token carries none of them is refused (method_required). Empty accepts
+      any method.
+  account_id_token_alg:
+    name: ID token signing algorithm
+    description: >-
+      How your issuer signs ID tokens for this client: ES256 (default) or
+      RS256. Many issuers such as Keycloak and Authentik default to RS256.
+      A mismatch makes sign-in fail.
+  allowed_subjects:
+    name: Allowed subjects
+    description: >-
+      The people who may sign in, one subject per list item. Copy the exact
+      subject= value from the "sign-in REFUSED" line in the Log tab after a
+      first refused attempt. Keep it listed for as long as the person needs
+      access. Commas are not allowed in an item.
+  enable_live_ses:
+    name: Send real email through Amazon SES
+    description: >-
+      Off by default: sending is simulated and no email leaves the app. On
+      needs the AWS keys below and an SES account that is set up. Real sending
+      has not been tested with this app and costs money.
+  default_ses_region:
+    name: Default SES region
+    description: >-
+      AWS region name such as us-east-1 or eu-west-1. Used when sending
+      through Amazon SES. Default us-east-1.
+  aws_access_key_id:
+    name: AWS access key ID
+    description: >-
+      Only used when real sending is on. An access key with Amazon SES
+      permissions. Leave empty for simulated sending.
+  aws_secret_access_key:
+    name: AWS secret access key
+    description: >-
+      Only used when real sending is on, together with the access key ID. Leave
+      empty for simulated sending.
+network:
+  8787/tcp: Nightmail dashboard and API. Forward your HTTPS address to this port; there is no Home Assistant sidebar panel.
