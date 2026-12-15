@@ -655,6 +655,47 @@ expect_key_halt "(j4) not JSON" "this is not json $KMARK $(jq -r .d <<<"$GOODKEY
 expect_key_halt "(j5) curve P-384" "$(jq -c --arg m "$KMARK" '.crv="P-384" | .note=$m' <<<"$GOODKEY")" '"crv" must be "P-256"'
 expect_key_halt "(j6) x is not a point on the curve" "$(jq -c --arg m "$KMARK" '.x="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" | .note=$m' <<<"$GOODKEY")" 'cannot import it as a P-256 signing key'
 expect_key_halt "(j7) a JSON array" "[\"$KMARK\"]" 'it is not a JSON object'
+# (k) a STORED key file that is empty or broken: init halts before anything else is created, names the file and the
+# restore-or-delete choice, never echoes any byte of it, and never touches, replaces or regenerates it (the issuer holds
+# its public half) - with a client id set and without one.
+expect_keyfile_halt() { # <label> <empty|corrupt> <client id or empty>
+    local code logs before want
+    write_options "$WORK/c" "$(default_options https://a.example | jq -c --arg id "$3" '.account_client_id=$id')"
+    if [[ $2 == empty ]]; then
+        in_data c 'mkdir -p /d/secrets && chmod 700 /d/secrets && : >/d/secrets/oidc_client_key.json && chmod 600 /d/secrets/oidc_client_key.json'
+        want='the file is empty'
+    else
+        in_data c "mkdir -p /d/secrets && chmod 700 /d/secrets && printf '%s' '{garbage $KMARK' >/d/secrets/oidc_client_key.json && chmod 600 /d/secrets/oidc_client_key.json"
+        want='it is not valid JSON'
+    fi
+    before=$(in_data c 'sha256sum /d/secrets/oidc_client_key.json; stat -c %s /d/secrets/oidc_client_key.json')
+    run_container $C "$WORK/c"
+    code=$(timeout 90 docker wait $C 2>/dev/null)
+    logs=$(docker logs $C 2>&1)
+    check "$1: container halts (exit ${code:-none})" test -n "$code" -a "${code:-0}" != 0
+    check "$1: the error names the file, the reason ($want) and the choice: restore from a backup, or delete it to generate a NEW key and re-register" test -n "$(grep -F 'the stored sign-in key /data/secrets/oidc_client_key.json is not a valid P-256 private JWK' <<<"$logs" | grep -F "($want)" | grep -F 'Restore it from a backup of /data/secrets, or delete the file to generate a NEW key (you must then register the new public key with your issuer)')"
+    check "$1: no byte of the file is echoed (marker absent from the logs)" test -z "$(grep -F "$KMARK" <<<"$logs")"
+    check "$1: the file is byte-identical afterwards (sha256 and size): not touched, not regenerated" test "$(in_data c 'sha256sum /d/secrets/oidc_client_key.json; stat -c %s /d/secrets/oidc_client_key.json')" = "$before"
+    check "$1: nothing else started or was created (no Postgres, API or worker; no /data/postgres, no garage.toml)" test -z "$(grep -E 'starting PostgreSQL|api: starting|worker: starting' <<<"$logs")" -a "$(in_data c 'ls -d /d/postgres /d/garage/garage.toml 2>/dev/null | wc -l')" = 0
+    docker rm -f $C >/dev/null
+    in_data c 'rm -rf /d/* /d/.[!.]*'
+}
+expect_keyfile_halt "(k1) corrupt key file, client id set" corrupt fake-client
+expect_keyfile_halt "(k2) corrupt key file, client id empty" corrupt ""
+expect_keyfile_halt "(k3) EMPTY key file, client id set" empty fake-client
+expect_keyfile_halt "(k4) EMPTY key file, client id empty" empty ""
+# (k5) the option key wins over a broken stored file: the app starts, with a warning, and the file stays as it is
+write_options "$WORK/c" "$(default_options https://a.example | jq -c --arg k "$GOODKEY" '.account_client_private_key=$k | .account_client_id="fake-client"')"
+in_data c "mkdir -p /d/secrets && chmod 700 /d/secrets && printf '%s' '{garbage $KMARK' >/d/secrets/oidc_client_key.json && chmod 600 /d/secrets/oidc_client_key.json"
+KSUM=$(in_data c 'sha256sum /d/secrets/oidc_client_key.json')
+run_container $C "$WORK/c"
+check "(k5) option key valid + stored file broken: the app starts" ready_inside $C 120
+K5LOGS=$(docker logs $C 2>&1)
+check "(k5) a WARNING names the broken file and says the option wins" test -n "$(grep -F 'WARNING: the stored sign-in key /data/secrets/oidc_client_key.json is not a valid P-256 private JWK' <<<"$K5LOGS" | grep -F 'option account_client_private_key is set and wins')"
+check "(k5) the API uses the option key (sha256 of its env value = the option) and the file is untouched" test "$(dx -u "$APP_UID" $C sh -c "tr '\0' '\n' </proc/$(api_pid $C)/environ | sed -n 's/^ACCOUNT_CLIENT_PRIVATE_KEY=//p' | tr -d '\n' | sha256sum | cut -d' ' -f1")" = "$(printf '%s' "$GOODKEY" | sha256sum | cut -d' ' -f1)" -a "$(in_data c 'sha256sum /d/secrets/oidc_client_key.json')" = "$KSUM"
+check "(k5) no byte of the broken file or of the option key reached the logs" test -z "$(grep -F -e "$KMARK" -e "$(jq -r .d <<<"$GOODKEY")" <<<"$K5LOGS")"
+docker rm -f $C >/dev/null
+in_data c 'rm -rf /d/* /d/.[!.]*'
 check "(g) port 65535 is still accepted" docker run --rm --entrypoint bash "$IMAGE" -c 'source /usr/lib/nightmail/lib.sh; echo "{\"public_url\":\"https://a.example:65535\"}" >/tmp/o.json; NM_OPTIONS=/tmp/o.json; nm_resolve_public_url'
 
 # live SES env mapping: no network, fake keys, fake client key (JSON string, verbatim)
@@ -694,9 +735,10 @@ ALOGS=$(docker logs $A 2>&1)
 check "registration block printed on every start while the client id is empty (cold start, start, restart = 3)" test "$(grep -c 'SIGN-IN SETUP: register this client' <<<"$ALOGS")" = 3
 hasf "Redirect URL ........ http://127.0.0.1:$APORT/api/auth/callback/account" "$ALOGS" && pass "block: redirect URL is the callback for the effective public_url" || fail "block: redirect URL"
 hasf "Post-logout URL ..... http://127.0.0.1:$APORT/" "$ALOGS" && pass "block: post-logout URL is the effective public_url + /" || fail "block: post-logout URL"
-for want in 'Client type .......... confidential' 'private_key_jwt, signing algorithm ES256' 'PKCE ................. S256' 'Scopes ............... openid profile email' 'code / authorization_code' 'put the client id it gives you into the app option' '"keys":['; do
+for want in 'Client type .......... confidential' 'private_key_jwt, signing algorithm ES256' 'PKCE ................. S256' 'Scopes ............... openid profile email' 'code / authorization_code' 'put the client id it gives you into the app option' '"keys":[' 'ID token signing alg . ES256' "signs ID tokens with RS256 by default, set this client's ID token signing algorithm to ES256 in the issuer"; do
     check "block mentions: $want" hasf "$want" "$ALOGS"
 done
+check "block: with a configured public_url there is no 'public_url is not set' fallback note" test -z "$(grep -F 'NOTE: public_url is not set' <<<"$ALOGS")"
 check "block: the public JWK has kty crv x y kid alg use and no d" test "$(awk '/Public key \(JWK\), one line:/ {getline; sub(/^.*\[nightmail\] /, ""); print}' <<<"$ALOGS" | tail -1 | jq -c 'keys | sort')" = '["alg","crv","kid","kty","use","x","y"]'
 RT=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
 info "signature round trip: $RT"
@@ -718,6 +760,14 @@ dx $A rm -f /dev/shm/dpat /dev/shm/xpat
 mkdir -p "$WORK/h"
 K=$(docker run --rm --entrypoint bash -v "$WORK/h:/data" "$IMAGE" -c 'mkdir -p /data/secrets && chmod 700 /data/secrets && echo "{\"public_url\":\"https://k.example\"}" >/data/options.json && nightmail-keygen >/tmp/o.txt; echo "rc=$? $(stat -c %a /data/secrets/oidc_client_key.json) $(grep -c "k.example/api/auth/callback/account" /tmp/o.txt)"; node /usr/lib/nightmail/oidc-key.mjs validate </data/secrets/oidc_client_key.json && echo valid; rm -rf /data/secrets /data/options.json')
 check "nightmail-keygen creates a missing key like init (0600, valid) and prints a block for the options' public_url (got: $(tr '\n' ' ' <<<"$K"))" test "$K" = $'rc=0 600 1\nvalid'
+K2=$(docker run --rm --entrypoint bash -v "$WORK/h:/data" "$IMAGE" -c 'mkdir -p /data/secrets && chmod 700 /data/secrets && echo "{}" >/data/options.json
+nightmail-keygen >/tmp/o.txt; echo "rc=$? fallback_note=$(grep -c "NOTE: public_url is not set, so the URLs below are the local fallback http://127.0.0.1:8787" /tmp/o.txt) callback=$(grep -c "Redirect URL ........ http://127.0.0.1:8787/api/auth/callback/account" /tmp/o.txt) idalg=$(grep -c "ID token signing alg . ES256" /tmp/o.txt)"
+: >/data/secrets/oidc_client_key.json; sum=$(sha256sum /data/secrets/oidc_client_key.json)
+nightmail-keygen >/tmp/o2.txt 2>&1; echo "empty_file rc=$? refused=$(grep -c "the stored sign-in key /data/secrets/oidc_client_key.json is not a valid P-256 private JWK (the file is empty)" /tmp/o2.txt) untouched=$([ "$(sha256sum /data/secrets/oidc_client_key.json)" = "$sum" ] && echo yes || echo no)"
+printf "{garbage" >/data/secrets/oidc_client_key.json; sum=$(sha256sum /data/secrets/oidc_client_key.json)
+nightmail-keygen >/tmp/o3.txt 2>&1; echo "corrupt_file rc=$? refused=$(grep -c "is not a valid P-256 private JWK (it is not valid JSON)" /tmp/o3.txt) untouched=$([ "$(sha256sum /data/secrets/oidc_client_key.json)" = "$sum" ] && echo yes || echo no) leaked=$(grep -c garbage /tmp/o3.txt)"
+rm -rf /data/secrets /data/options.json')
+check "nightmail-keygen with empty public_url: the fallback note, fallback URLs and the ID token line; an empty or corrupt stored key is refused (exit 1) and left untouched, without echoing it (got: $(tr '\n' ' ' <<<"$K2"))" test "$K2" = $'rc=0 fallback_note=1 callback=1 idalg=1\nempty_file rc=1 refused=1 untouched=yes\ncorrupt_file rc=1 refused=1 untouched=yes leaked=0'
 
 # ---------------------------------------------------------------------------
 section "18. signin-watch and nightmail-signins (container A, default 10 s polling)"
@@ -734,57 +784,90 @@ INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES
  ('https://issuer.test','sub-admitted-t2','ok2@example.test','Admitted Two','signed_in'),
  ('https://issuer.test',E'sub-hostile-t1\n[nightmail] FORGED subject=x',E'evil\r\nmail@example.test',
    E'Eve\n[nightmail] FORGED LINE\r\x1b[31mRED\x1b]0;title\x07\u202eevil\u2066x\u2069\u2028y\u2029z\x7f\u0085\ttab' || repeat('A',500),'not_approved'),
- ('https://issuer.test','sub-long-t1-' || repeat('S',300),NULL,'','method_required');
+ ('https://issuer.test','sub-long-t1-' || repeat('S',300),NULL,'','method_required'),
+ ('https://issuer.test','sub-invis-t1','inv' || U&'\FEFF\00AD' || '@example.test','Alice' || U&'\+0E0049\+0E0047\+0E004E\+0E004F\+0E0052\+0E0045\+0E007F\200B\FE0F\3164\115F\034F' || 'X','not_approved'),
+ ('https://issuer.test','sub-e200-' || repeat(U&'\+01F600', 191),'e@example.test','Emoji','not_approved'),
+ ('https://issuer.test','sub-c255-' || repeat('y', 246),'c@example.test','C255','not_approved'),
+ ('https://issuer.test','sub-tag-t1-' || U&'\+0E0049' || 'x','t@example.test','Tag','not_approved'),
+ ('https://issuer.test','sub-xlong-' || repeat('L', 1100),repeat('m', 300) || '@example.test','XLong','not_approved'),
+ ('https://issuer.test','sub-recreate-t1','rc@example.test','Recreate','not_approved'),
+ ('https://issuer.test','sub-extra-t1','ok@example.test','Extra','signed_in_extra');
 SQL
 if wait_for_log $A "$LOG_FROM" 'subject=sub-refused-t1' 25; then
     pass "a refused row was logged $(since "$T0")s after insertion (limit 25 s)"
 else
     fail "refused row not logged within 25 s"
 fi
-wait_for_log $A "$LOG_FROM" 'subject=sub-long-t1-' 5
+wait_for_log $A "$LOG_FROM" 'subject=sub-xlong-' 5
 W=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM + 1))")
 REFUSED=$(grep -a 'sign-in REFUSED' <<<"$W")
 R1=$(grep -a 'subject=sub-refused-t1' <<<"$W")
-check "refused row: exactly ONE line, with outcome, attempts, subject, email, name and the allowed_subjects instruction" test "$(grep -c . <<<"$R1")" = 1 -a -n "$(grep -F '[nightmail] sign-in REFUSED (not_approved, attempts=1, last=' <<<"$R1" | grep -F 'subject=sub-refused-t1 email=refused-t1@example.test name=Refused Person. To allow this person, add the subject to the app option "allowed_subjects" and restart the app.')"
-check "admitted rows (signed_in:subject and plain signed_in) are NOT logged" test -z "$(grep -a -e 'sub-admitted-t1' -e 'sub-admitted-t2' <<<"$W")"
+check "refused row: exactly ONE line, with outcome, attempts, subject, issuer, email, name and the allowed_subjects instruction" test "$(grep -c . <<<"$R1")" = 1 -a -n "$(grep -F '[nightmail] sign-in REFUSED (not_approved, attempts=1, last=' <<<"$R1" | grep -F 'subject=sub-refused-t1 issuer=https://issuer.test email=refused-t1@example.test name=Refused Person. To allow this person, add the subject to the app option "allowed_subjects" and restart the app.')"
+check "admitted rows (signed_in:subject, plain signed_in, and a signed_in_extra look-alike: upstream admits on startsWith signed_in) are NOT logged" test -z "$(grep -a -e 'sub-admitted-t1' -e 'sub-admitted-t2' -e 'sub-extra-t1' <<<"$W")"
 HL=$(grep -a 'sub-hostile-t1' <<<"$W")
 check "hostile row: exactly one line" test "$(grep -c . <<<"$HL")" = 1
-check "hostile row: control characters, bidi and separators became '?' (exact expected text)" hasf 'subject=sub-hostile-t1?[nightmail] FORGED subject=x email=evil??mail@example.test name=Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA' "$HL"
+check "hostile row: control characters, bidi and separators became '?' (exact expected text)" hasf 'subject=sub-hostile-t1?[nightmail] FORGED subject=x (subject altered for display: do NOT copy it; look up the exact value at your issuer) issuer=https://issuer.test email=evil??mail@example.test name=Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA' "$HL"
 check "no line of the log starts with a forged [nightmail] FORGED marker" test "$(grep -a -c '^\[nightmail\] FORGED' <<<"$W")" = 0
-check "detector control: the control-character grep does flag a sample with ESC (1) and a bidi override (1)" test "$(printf 'a\033b\n' | LC_ALL=C grep -c -P '[\x01-\x1f\x7f]')$(printf 'a\xe2\x80\xaeb\n' | LC_ALL=C grep -c -P '\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]')" = 11
-check "no REFUSED line contains a control character, C1, line/paragraph separator or bidi override/isolate" test "$(LC_ALL=C grep -a -c -P '[\x01-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]|\xd8\x9c' <<<"$REFUSED")" = 0
+# UTF-8 byte patterns of everything the sanitizer must replace; plain ASCII and ordinary letters must not match.
+BAD_BYTES='[\x01-\x1f\x7f]|\xc2[\x80-\x9f\xad]|\xcd\x8f|\xd8\x9c|\xe1\x85[\x9f\xa0]|\xe1\x9e[\xb4\xb5]|\xe1\xa0[\x8b-\x8f]|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xaf]|\xe3\x85\xa4|\xef\xb8[\x80-\x8f]|\xef\xbb\xbf|\xef\xbe\xa0|\xef\xbf[\xb9-\xbb]|\xf3\xa0[\x80\x81\x84-\x87][\x80-\xbf]'
+DETECT=$(for sample in 'a\033b' 'a\xe2\x80\xaeb' 'a\xf3\xa0\x81\x89b' 'a\xe2\x80\x8bb' 'a\xef\xbb\xbfb' 'a\xc2\xadb' 'a\xef\xb8\x8fb' 'a\xe3\x85\xa4b' 'a\xf3\xa0\x84\x80b' 'caf\xc3\xa9 \xf0\x9f\x98\x80'; do printf "$sample\n" | LC_ALL=C grep -c -P "$BAD_BYTES"; done | tr '\n' ' ')
+check "detector control: the byte pattern flags ESC, bidi override, TAG, ZWSP, BOM, soft hyphen, variation selector, Hangul filler, VS supplement (9 hits) but not an accented letter or an emoji (0): $DETECT" test "$DETECT" = "1 1 1 1 1 1 1 1 1 0 "
+check "no REFUSED line contains a control character, C1, separator, bidi, zero-width, format, variation-selector, filler or TAG character" test "$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$REFUSED")" = 0
 NAMEFIELD=$(sed -n 's/.* name=\(.*\)\. To allow this person.*/\1/p' <<<"$HL")
 check "hostile name capped at 120 characters plus '...' (length ${#NAMEFIELD})" test "${#NAMEFIELD}" = 123 -a "${NAMEFIELD: -3}" = '...'
 LONG=$(grep -a 'subject=sub-long-t1-' <<<"$W")
-SUBFIELD=$(sed -n 's/.* subject=\([^ ]*\) email=.*/\1/p' <<<"$LONG")
-check "long subject capped at 120 characters plus '...' (length ${#SUBFIELD}); empty email/name shown as '-'; method_required advice differs" test "${#SUBFIELD}" = 123 -a -n "$(grep -F 'email=- name=-. The sign-in did not use a method' <<<"$LONG")"
+check "300-character subject printed in FULL (cap is 1024) with no 'altered' text; empty email/name shown as '-'; method_required advice differs" test -n "$(grep -F "subject=sub-long-t1-$(printf 'S%.0s' {1..300}) issuer=https://issuer.test email=- name=-. The sign-in did not use a method" <<<"$LONG")" -a -z "$(grep -F 'altered' <<<"$LONG")"
+EMOJI200="sub-e200-$(printf '\xf0\x9f\x98\x80%.0s' {1..191})"
+check "200-character subject (multi-byte, 773 bytes) printed in full, no 'altered' text" test -n "$(grep -aF "subject=$EMOJI200 issuer=https://issuer.test" <<<"$W")"
+check "255-character ASCII subject printed in full, no 'altered' text" test -n "$(grep -aF "subject=sub-c255-$(printf 'y%.0s' {1..246}) issuer=https://issuer.test" <<<"$W")"
+check "subject with a TAG character: shown with '?' and the explicit 'altered, do NOT copy' text" test -n "$(grep -aF 'subject=sub-tag-t1-?x (subject altered for display: do NOT copy it; look up the exact value at your issuer) issuer=https://issuer.test' <<<"$W")"
+XL=$(grep -a 'subject=sub-xlong-' <<<"$W")
+XLSUB=$(sed -n 's/.* subject=\(sub-xlong-[^ ]*\) (subject altered for display.*/\1/p' <<<"$XL")
+check "1100-character subject cut to 1024 characters plus '...' (length ${#XLSUB}) and carries the 'altered' text" test "${#XLSUB}" = 1027 -a "${XLSUB: -3}" = '...'
+XLMAIL=$(sed -n 's/.* email=\([^ ]*\) name=.*/\1/p' <<<"$XL")
+check "other fields keep the 120-character cap: a 300-character email shows 123 characters (${#XLMAIL})" test "${#XLMAIL}" = 123 -a "${XLMAIL: -3}" = '...'
+IV=$(grep -a 'subject=sub-invis-t1' <<<"$W")
+check "invisible-character row: exactly one line; zero-width, soft hyphen, BOM, variation selector, fillers and TAG characters became '?' (exact text); clean subject, no 'altered'" test "$(grep -c . <<<"$IV")" = 1 -a -n "$(grep -F "subject=sub-invis-t1 issuer=https://issuer.test email=inv??@example.test name=Alice$(printf '?%.0s' {1..12})X. To allow" <<<"$IV")"
 # an update logs again; an unchanged row does not repeat
 LOG_FROM2=$(docker logs $A 2>&1 | wc -l)
 psql_pg $A <<<"UPDATE nightmail_signin_attempts SET attempts = attempts + 1, last_at = now() WHERE subject = 'sub-refused-t1'"
 check "attempts 1 -> 2 is logged again within 25 s" wait_for_log $A "$LOG_FROM2" 'attempts=2' 25
 sleep 12
 W=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM + 1))")
-check "after two more polls nothing repeated: refused-t1 logged exactly twice (attempts=1, attempts=2), hostile once, long once" test "$(grep -a -c 'subject=sub-refused-t1' <<<"$W")$(grep -a -c 'subject=sub-hostile-t1' <<<"$W")$(grep -a -c 'subject=sub-long-t1-' <<<"$W")" = 211
+check "after two more polls nothing repeated: refused-t1 logged exactly twice (attempts=1, attempts=2), hostile once, long once, invisible once" test "$(grep -a -c 'subject=sub-refused-t1' <<<"$W")$(grep -a -c 'subject=sub-hostile-t1' <<<"$W")$(grep -a -c 'subject=sub-long-t1-' <<<"$W")$(grep -a -c 'subject=sub-invis-t1' <<<"$W")" = 2111
+# a row pruned and recreated (new first_at) with the SAME attempts and outcome is a new event and logs again
+LOG_FROM4=$(docker logs $A 2>&1 | wc -l)
+psql_pg $A <<'SQL'
+BEGIN;
+DELETE FROM nightmail_signin_attempts WHERE subject = 'sub-recreate-t1';
+INSERT INTO nightmail_signin_attempts(issuer,subject,email,name,outcome) VALUES ('https://issuer.test','sub-recreate-t1','rc@example.test','Recreate','not_approved');
+COMMIT;
+SQL
+check "recreated row (identical attempts and outcome, new first_at) is logged again within 25 s" wait_for_log $A "$LOG_FROM4" 'subject=sub-recreate-t1' 25
 check "no watcher warning during all that" test -z "$(grep -a 'signin-watch: cannot read\|signin-watch: the sign-in table' <<<"$W")"
 # the table
 SO=$(dx $A nightmail-signins); SORC=$?
 check "nightmail-signins: exit 0, header lists last_at, outcome, attempts, subject, email, name, issuer" test "$SORC" = 0 -a -n "$(grep -E '^ +last_at +\| +outcome +\| +attempts +\| +subject +\| +email +\| +name +\| +issuer' <<<"$SO")"
-check "nightmail-signins: lists refused AND admitted rows (outcomes not_approved, signed_in:subject, signed_in, method_required)" test "$(grep -c -E '\| (not_approved|signed_in:subject|signed_in|method_required) +\|' <<<"$SO")" = 5
+check "nightmail-signins: lists refused AND admitted rows (outcomes not_approved, signed_in:subject, signed_in, signed_in_extra, method_required): 12" test "$(grep -c -E '\| (not_approved|signed_in:subject|signed_in|signed_in_extra|method_required) +\|' <<<"$SO")" = 12
 HROW=$(grep -F 'sub-hostile-t1' <<<"$SO")
 check "nightmail-signins: hostile row sanitized like the watcher (same expected texts; columns are padded)" test "$(grep -c . <<<"$HROW")" = 1 -a -n "$(grep -F 'sub-hostile-t1?[nightmail] FORGED subject=x ' <<<"$HROW" | grep -F '| evil??mail@example.test ' | grep -F '| Eve?[nightmail] FORGED LINE??[31mRED?]0;title??evil?x??y?z???tabAAAA')"
 check "nightmail-signins: hostile name capped to 120 characters plus '...' (123)" test "$(grep -F 'sub-hostile-t1' <<<"$SO" | awk -F'|' '{gsub(/^ +| +$/, "", $6); print length($6)}')" = 123
-check "nightmail-signins: no control character or bidi override, no forged line" test "$(LC_ALL=C grep -a -c -P '[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]|\xd8\x9c' <<<"$SO")" = 0 -a "$(grep -a -c '^\[nightmail\] FORGED' <<<"$SO")" = 0
-check "nightmail-signins 1 works; the first table also ends with the row count" test "$(dx $A nightmail-signins 1 | grep -c 'sub-refused-t1')" = 1 -a -n "$(grep -F '(5 rows)' <<<"$SO")"
+check "nightmail-signins: no control, bidi, zero-width, format, variation-selector, filler or TAG character, no forged line" test "$(LC_ALL=C grep -a -c -P "$BAD_BYTES" <<<"$SO")" = 0 -a "$(grep -a -c '^\[nightmail\] FORGED' <<<"$SO")" = 0
+check "nightmail-signins: invisible-character row sanitized like the watcher" test -n "$(grep -F 'sub-invis-t1 ' <<<"$SO" | grep -F '| inv??@example.test ' | grep -F "| Alice$(printf '?%.0s' {1..12})X ")"
+check "nightmail-signins: long subjects in full (200 emoji, 255 ASCII) without 'altered'; TAG, hostile and 1100-character subjects marked [ALTERED: do not copy]; the explanatory footer is printed" test -n "$(grep -aF "$EMOJI200 " <<<"$SO" | grep -v ALTERED)" -a -n "$(grep -aF "sub-c255-$(printf 'y%.0s' {1..246}) " <<<"$SO" | grep -v ALTERED)" -a "$(grep -c 'ALTERED: do not copy\]' <<<"$SO")" = 4 -a -n "$(grep -F 'sub-tag-t1-?x [ALTERED: do not copy]' <<<"$SO")" -a -n "$(grep -F 'Subjects marked [ALTERED: do not copy] were changed for display' <<<"$SO")"
+check "nightmail-signins 1 works; the first table also ends with the row count" test "$(dx $A nightmail-signins 1 | grep -c 'sub-refused-t1')" = 1 -a -n "$(grep -F '(12 rows)' <<<"$SO")"
 dx $A nightmail-signins abc >/dev/null 2>&1; BADRC=$?
 check "nightmail-signins abc: usage error, exit 2" test "$BADRC" = 2
+dx $A nightmail-signins 1 2 >/dev/null 2>&1; BADRC2=$?
+check "nightmail-signins 1 2: extra argument is a usage error, exit 2" test "$BADRC2" = 2
 # restart: the recent refusals are listed once
 LOG_FROM3=$(docker logs $A 2>&1 | wc -l)
 docker restart -t 60 $A >/dev/null
 wait_ready $APORT 120 >/dev/null
-check "after a restart the watcher states the count of recent refusals" wait_for_log $A "$LOG_FROM3" 'signin-watch: 3 refused sign-in(s) in the last 24 h' 30
+check "after a restart the watcher states the count of recent refusals" wait_for_log $A "$LOG_FROM3" 'signin-watch: 9 refused sign-in(s) in the last 24 h' 30
 sleep 12
 W3=$(docker logs $A 2>&1 | tail -n +"$((LOG_FROM3 + 1))")
-check "after a restart the 3 refusals are each listed exactly once (and no admitted row)" test "$(grep -a -c 'sign-in REFUSED' <<<"$W3")" = 3 -a -z "$(grep -a 'sub-admitted' <<<"$W3")"
+check "after a restart the 9 refusals are each listed exactly once (and no admitted row, no signed_in_extra)" test "$(grep -a -c 'sign-in REFUSED' <<<"$W3")" = 9 -a -z "$(grep -a -e 'sub-admitted' -e 'sub-extra-t1' <<<"$W3")"
 check "restart: registration block printed again (4 starts)" test "$(docker logs $A 2>&1 | grep -c 'SIGN-IN SETUP: register this client')" = 4
 check "restart: OIDC key file byte-identical" test "$(dx $A sha256sum $KEYFILE)" = "$KEY_SUM_18"
 RT2=$(docker logs $A 2>&1 | dx -i $A node /tmp/oidc-check.mjs roundtrip)
@@ -964,6 +1047,20 @@ check "recovery: the app becomes ready with a regenerated key pair" ready_inside
 docker cp "$HERE/s3-smoke.mjs" $G:/tmp/s3-smoke.mjs
 check "recovery: the SDK works with the new key (Put/Get/List/Delete)" run_in_app_env $G /tmp/s3-smoke.mjs
 check "recovery: an object stored before the deletion is still readable" run_in_app_env $G /tmp/s3-smoke.mjs check-marker
+docker rm -f $G >/dev/null
+
+# ---------------------------------------------------------------------------
+section "16b. NM_SIGNIN_INTERVAL / NM_APP_STOP_WAIT must be whole numbers >= 1 (0 or garbage would hot-loop the watcher)"
+V=$(docker run --rm --entrypoint bash "$IMAGE" -c 'for v in 0 abc -5 "" 3 007 "1 2"; do NM_SIGNIN_INTERVAL=$v NM_APP_STOP_WAIT=$v bash -c "source /usr/lib/nightmail/lib.sh; echo \$NM_SIGNIN_INTERVAL/\$NM_APP_STOP_WAIT"; done' 2>&1)
+check "values 0, abc, -5, '1 2' fall back to 10 / 25, empty is the default, 3 and 007 are accepted (got: $(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' '))" test "$(grep -E '^[0-9]+/[0-9]+$' <<<"$V" | tr '\n' ' ')" = "10/25 10/25 10/25 10/25 3/3 7/7 10/25 "
+check "each rejected value logged a WARNING for both variables (8 warnings)" test "$(grep -c "WARNING: NM_[A-Z_]*='.*' is not a whole number of 1 or more; using" <<<"$V")" = 8
+run_container $G "$WORK/g" -e NM_SIGNIN_INTERVAL=0 -e NM_APP_STOP_WAIT=abc
+check "app with NM_SIGNIN_INTERVAL=0 starts" ready_inside $G 90
+sleep 3
+SESS() { dx $G s6-setuidgid postgres psql -h /run/postgresql -d nightmail -Atc "select sessions from pg_stat_database where datname = 'nightmail'"; }
+S1=$(SESS); sleep 12; S2=$(SESS)
+check "NM_SIGNIN_INTERVAL=0 did not hot-loop: $((S2 - S1)) new database sessions in 12 s (a poll every 10 s adds at most 2; limit 8)" test "$((S2 - S1))" -le 8
+check "the watcher said it fell back to the default" test -n "$(docker logs $G 2>&1 | grep -F "WARNING: NM_SIGNIN_INTERVAL='0' is not a whole number of 1 or more; using 10")"
 docker rm -f $G >/dev/null
 
 # ---------------------------------------------------------------------------
