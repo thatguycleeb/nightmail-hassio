@@ -4,8 +4,8 @@ configuration:
     name: Public URL
     description: >-
       The https address you use in the browser, origin only, for example
-      https://mail.example.com (no path). Must be https unless it is
-      localhost. Empty falls back to http://127.0.0.1:8787 and sign-in will
+      https://mail.example.com (no path). Must be https, except
+      localhost and 127.0.0.1. Empty falls back to http://127.0.0.1:8787 and sign-in will
       not work.
   account_issuer:
     name: OIDC issuer
