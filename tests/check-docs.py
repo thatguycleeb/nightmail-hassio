@@ -105,7 +105,7 @@ FACT_VALUES = [
     (r"at an interval of (\d+) seconds until the first success", "dockerfile", r"^HEALTHCHECK .*--start-interval=(\d+)s\b"),
     (r"longer than (\d+) seconds counts as failed", "dockerfile", r"^HEALTHCHECK .*--timeout=(\d+)s\b"),
     (r"after (\d+) failed checks in a row", "dockerfile", r"^HEALTHCHECK .*--retries=(\d+)\b"),
-    (r"first (\d+) seconds after a start are not counted", "dockerfile", r"^HEALTHCHECK .*--start-period=(\d+)s\b"),
+    (r"for up to (\d+) seconds after a start", "dockerfile", r"^HEALTHCHECK .*--start-period=(\d+)s\b"),
 ]
 
 failures = []
