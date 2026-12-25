@@ -80,6 +80,14 @@ COPY rootfs /
 
 EXPOSE 8787
 
+# Docker health state for the Supervisor (it replaces the obsolete `watchdog:` URL in config.yaml).
+# /health/ready is 200 only when the API is up and can reach the database (503 otherwise); curl -f
+# turns anything but 2xx into a failure. start-period 300s: a slow first start on weak hardware
+# (about 450 migrations) is never counted as a failure; start-interval 5s: checks run every 5 s
+# inside the start period, so the app turns healthy within seconds of becoming ready;
+# 3 retries x 30s: a transient database hiccup does not mark the app unhealthy.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --start-interval=5s --retries=3 CMD curl -fsS -o /dev/null http://127.0.0.1:8787/health/ready || exit 1
+
 ARG NIGHTMAIL_REF
 LABEL \
     org.opencontainers.image.title="Home Assistant App: Nightmail" \
