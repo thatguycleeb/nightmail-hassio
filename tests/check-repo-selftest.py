@@ -29,7 +29,7 @@ GUARD = "if: github.repository == 'thatguycleeb/nightmail-hassio'"
 FAKE_SHA = "0123456789abcdef0123456789abcdef01234567"
 WORKFLOW_RUN = "  workflow_dispatch:\n  workflow_run:\n    workflows: [Builder]\n    types: [completed]\n\npermissions:"
 
-# (name, file, old text (exactly once), new text, text the FAIL output must contain)
+# (name, file, old text (exactly once, or exactly `count` times when a 6th element is given), new text, text the FAIL output must contain)
 MUTATIONS = [
     # --- caught by the first version of the checker, kept so that they stay caught
     ("pull_request_target trigger", ".github/workflows/builder.yaml",
@@ -117,6 +117,42 @@ MUTATIONS = [
      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\njobs:", "  cancel-in-progress: true\n\njobs:", "cancel-in-progress must be exactly"),
     ("manual builds of other branches share the publish group", ".github/workflows/builder.yaml",
      "|| (github.ref == 'refs/heads/main' && 'publish' || format('branch-{0}', github.ref)) }}", "|| 'publish' }}", "must not share the publish group"),
+    # --- runners, pip pins, LICENSE and repository.yaml
+    ("runs-on: self-hosted", ".github/workflows/lint.yaml",
+     "    runs-on: ubuntu-24.04\n", "    runs-on: self-hosted\n", "runs-on 'self-hosted'"),
+    ("runs-on: a list with self-hosted", ".github/workflows/lint.yaml",
+     "    runs-on: ubuntu-24.04\n", "    runs-on: [self-hosted, linux]\n", "is not one of"),
+    ("runs-on: a floating label", ".github/workflows/ci.yaml",
+     "    name: Smoke suite (amd64)\n    needs: static\n    runs-on: ubuntu-24.04\n", "    name: Smoke suite (amd64)\n    needs: static\n    runs-on: ubuntu-latest\n", "runs-on 'ubuntu-latest'"),
+    ("runs-on: matrix.os from a matrix the pinned action does not produce", ".github/workflows/builder.yaml",
+     "      matrix: ${{ fromJSON(needs.init.outputs.matrix) }}\n", "      matrix:\n        os: [self-hosted]\n        arch: [amd64]\n", "is not one of"),
+    ("pip install without a version pin (both occurrences)", ".github/workflows/ci.yaml",
+     "--only-binary=:all: PyYAML==6.0.3", "--only-binary=:all: PyYAML", "is not pinned as name==x.y.z", 2),
+    ("pip install with a version range", ".github/workflows/ci.yaml",
+     "--only-binary=:all: PyYAML==6.0.3\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config.yaml against",
+     "--only-binary=:all: PyYAML>=6\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config.yaml against", "is not pinned as name==x.y.z"),
+    ("pip install -r a requirements file", ".github/workflows/ci.yaml",
+     "--only-binary=:all: PyYAML==6.0.3\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config.yaml against",
+     "--only-binary=:all: -r requirements.txt\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config.yaml against", "pip flag '-r' is not allowed"),
+    ("pip install from a git URL", ".github/workflows/ci.yaml",
+     "--only-binary=:all: PyYAML==6.0.3\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      # About 10 minutes.",
+     "--only-binary=:all: git+https://example.test/x.git\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      # About 10 minutes.", "is not pinned as name==x.y.z"),
+    ("LICENSE holder changed", "LICENSE",
+     "Copyright (c) 2026 thatguycleeb", "Copyright (c) 2026 someone-else", "`Copyright (c) <4-digit year> thatguycleeb`"),
+    ("LICENSE year is not four digits", "LICENSE",
+     "Copyright (c) 2026 thatguycleeb", "Copyright (c) 26 thatguycleeb", "`Copyright (c) <4-digit year> thatguycleeb`"),
+    ("LICENSE first line changed", "LICENSE",
+     "MIT License\n\nCopyright", "The MIT License\n\nCopyright", "first line of LICENSE must be `MIT License`"),
+    ("LICENSE permission sentence removed", "LICENSE",
+     "Permission is hereby granted, free of charge, to any person obtaining a copy", "Permission is denied to any person obtaining a copy", "missing the standard permission sentence"),
+    ("repository.yaml maintainer with an email address", "repository.yaml",
+     "maintainer: thatguycleeb", "maintainer: thatguycleeb <x@example.test>", "repository.yaml contains an `@`"),
+    ("repository.yaml with an extra key", "repository.yaml",
+     "maintainer: thatguycleeb", "maintainer: thatguycleeb\nextra: value", "only the keys"),
+    ("repository.yaml url is not exactly the repository", "repository.yaml",
+     "url: https://github.com/thatguycleeb/nightmail-hassio", "url: https://github.com/thatguycleeb/nightmail-hassio/tree/main", "url must be exactly"),
+    ("repository.yaml with an @ in a comment", "repository.yaml",
+     "# https://developers.home-assistant.io/docs/apps/repository", "# https://developers.home-assistant.io/docs/apps/repository\n# contact: x@example.test", "repository.yaml contains an `@`"),
     # --- the Dockerfile and the notices (M1, M3, L3)
     ("ARG BUILD_VERSION missing before apk add", "nightmail/Dockerfile",
      "ARG BUILD_VERSION\n", "ARG BUILD_VERSIONS\n", "must declare `ARG BUILD_VERSION` before its `RUN apk add`"),
@@ -180,14 +216,15 @@ def main():
             return 1
 
         caught = 0
-        for n, (name, rel, old, new, expect) in enumerate(MUTATIONS, 1):
+        for n, (name, rel, old, new, expect, *opt) in enumerate(MUTATIONS, 1):
+            count = opt[0] if opt else 1
             tree = tmp / f"m{n}"
             shutil.copytree(base, tree)
             path = tree / rel
             text = path.read_text(encoding="utf-8")
-            if text.count(old) != 1:
+            if text.count(old) != count:
                 failures.append(name)
-                print(f"FAIL  {name}: the old text occurs {text.count(old)} times in {rel} (the table has drifted from the file)")
+                print(f"FAIL  {name}: the old text occurs {text.count(old)} times in {rel}, the table says {count} (the table has drifted from the file)")
                 shutil.rmtree(tree)
                 continue
             path.write_text(text.replace(old, new), encoding="utf-8")

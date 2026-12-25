@@ -34,6 +34,15 @@ because it needs the full git history (CI checks out one commit) and a developer
               (build-app.yaml and the `publish` job)
   concurrency every `cancel-in-progress` is exactly the pull-request-only expression (never a publish run cancelled), and
               builder.yaml's group puts pull requests, main (publish) and other-branch manual builds in different groups
+  runners     every `runs-on` is a GitHub-hosted label of ALLOWED_RUNNERS (ubuntu-24.04, ubuntu-24.04-arm), or exactly
+              `${{ matrix.os }}` in a job whose matrix is the output of the pinned prepare-multi-arch-matrix action
+              (a public repository must never run on a self-hosted runner)
+  pip         every `pip install` in a `run:` script pins each requirement as name==x.y.z; no -r/-e/-c, index, URL,
+              git or path installs and no flags outside ALLOWED_PIP_FLAGS
+  license     LICENSE starts with `MIT License`, has a `Copyright (c) <year> thatguycleeb` line and the standard
+              permission sentence
+  metadata    repository.yaml has only the keys name, url, maintainer; url is exactly the repository's https address;
+              no `@` anywhere in the file (no email address)
   ci          ci.yaml's static job runs the four checkers (config, docs, repo, repo selftest) and its smoke job needs
               `static` and runs `BUILD=1 tests/smoke.sh`
   dependabot  every update entry has a cooldown of at least 14 days
@@ -63,6 +72,7 @@ version guard's registry query, and anything that only happens on GitHub.
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -159,6 +169,17 @@ NOTICE_MUST_NAME = [
     "github.com/deuxfleurs-org/garage",
 ]
 NOTICE_MUST_NOT_SAY = ["Versions change when the image is rebuilt"]
+ALLOWED_RUNNERS = {"ubuntu-24.04", "ubuntu-24.04-arm"}
+# `runs-on: ${{ matrix.os }}` is allowed only where the matrix comes from the pinned prepare-multi-arch-matrix action
+# (builder.yaml: the init job's output; build-app.yaml: the reusable's `matrix` input, which only the publish job fills
+# from that same output).
+ALLOWED_MATRICES = {"${{ fromJSON(needs.init.outputs.matrix) }}", "${{ fromJSON(inputs.matrix) }}"}
+ALLOWED_PIP_FLAGS = {"--disable-pip-version-check", "--only-binary=:all:", "--no-cache-dir", "--quiet", "-q", "--no-input"}
+RE_PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(\[[A-Za-z0-9_,.-]+\])?==[0-9]+(\.[0-9]+)*$")
+RE_PIP_INSTALL = re.compile(r"""pip3?["']?\s+install(?:\s|$)""")
+RE_LICENSE_COPYRIGHT = re.compile(r"^Copyright \(c\) [0-9]{4} thatguycleeb$", re.M)
+LICENSE_PERMISSION = "Permission is hereby granted, free of charge, to any person obtaining a copy"
+REPOSITORY_YAML_KEYS = {"name", "url", "maintainer"}
 RE_NOREPLY = re.compile(r"^([0-9]+\+)?thatguycleeb@users\.noreply\.github\.com$")
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -615,6 +636,88 @@ if "builder.yaml" in workflows and (workflows["builder.yaml"].get("concurrency")
     fail("concurrency", "builder.yaml group must be exactly the pr / publish (main) / branch group expression: manual builds of other branches must not share the publish group")
 if not any(f.startswith("concurrency:") for f in failures):
     ok("concurrency", "cancel-in-progress is pull-request-only everywhere; publish and branch builds have separate groups")
+
+# ---------------------------------------------------------------------------- runners
+n_runs = 0
+for name, doc in workflows.items():
+    for job_id, job in jobs(doc).items():
+        if "runs-on" not in job:
+            if not isinstance(job.get("uses"), str):
+                fail("runners", f"{name} job {job_id}: no `runs-on`")
+            continue
+        n_runs += 1
+        ro = job["runs-on"]
+        matrix = (job.get("strategy") or {}).get("matrix")
+        if isinstance(ro, str) and ro in ALLOWED_RUNNERS:
+            continue
+        if ro == "${{ matrix.os }}" and isinstance(matrix, str) and matrix in ALLOWED_MATRICES:
+            continue
+        fail("runners", f"{name} job {job_id}: runs-on {ro!r} (matrix {matrix!r}) is not one of {sorted(ALLOWED_RUNNERS)} or `${{{{ matrix.os }}}}` from the pinned matrix action; a public repository must not use self-hosted or floating runners")
+if not any(f.startswith("runners:") for f in failures):
+    ok("runners", f"{n_runs} jobs run on GitHub-hosted labels of the allow-list (or the pinned matrix action's os)")
+
+# ---------------------------------------------------------------------------- pip
+n_pip = 0
+for name, doc in workflows.items():
+    for job_id, job in jobs(doc).items():
+        for s in steps_of(job):
+            script = str(s.get("run", "")).replace("\\\n", " ")
+            for line in script.splitlines():
+                m = RE_PIP_INSTALL.search(line)
+                if not m:
+                    continue
+                n_pip += 1
+                cmd = re.split(r"&&|\|\||;|\|", line[m.end():])[0]
+                try:
+                    tokens = shlex.split(cmd, comments=True)
+                except ValueError:
+                    fail("pip", f"{name} job {job_id}: cannot parse `pip install{cmd}`")
+                    continue
+                reqs = [x for x in tokens if not x.startswith("-")]
+                for tok in tokens:
+                    if tok.startswith("-") and tok not in ALLOWED_PIP_FLAGS:
+                        fail("pip", f"{name} job {job_id}: pip flag {tok!r} is not allowed (no -r/-e/-c, index or find-links options)")
+                if not reqs:
+                    fail("pip", f"{name} job {job_id}: `pip install` without a requirement")
+                for r in reqs:
+                    if not RE_PIN.match(r):
+                        fail("pip", f"{name} job {job_id}: requirement {r!r} is not pinned as name==x.y.z (no ranges, URLs, git or paths)")
+if not any(f.startswith("pip:") for f in failures):
+    ok("pip", f"{n_pip} pip install commands, every requirement pinned with ==")
+
+# ---------------------------------------------------------------------------- license
+lic_path = ROOT / "LICENSE"
+if lic_path.is_file():
+    lic = lic_path.read_text(encoding="utf-8")
+    if lic.splitlines()[:1] != ["MIT License"]:
+        fail("license", "the first line of LICENSE must be `MIT License`")
+    if not RE_LICENSE_COPYRIGHT.search(lic):
+        fail("license", "LICENSE needs a line `Copyright (c) <4-digit year> thatguycleeb`")
+    if LICENSE_PERMISSION not in " ".join(lic.split()):
+        fail("license", f"LICENSE is missing the standard permission sentence ({LICENSE_PERMISSION!r})")
+    if not any(f.startswith("license:") for f in failures):
+        ok("license", "LICENSE: MIT License, Copyright (c) <year> thatguycleeb, standard permission sentence")
+
+# ---------------------------------------------------------------------------- metadata
+ry_path = ROOT / "repository.yaml"
+if ry_path.is_file():
+    ry_text = ry_path.read_text(encoding="utf-8")
+    try:
+        ry = yaml.safe_load(ry_text)
+    except yaml.YAMLError:
+        ry = None  # the files group reports a repository.yaml that does not parse
+    if "@" in ry_text:
+        fail("metadata", "repository.yaml contains an `@` (an email address?)")
+    if isinstance(ry, dict):
+        extra = set(ry) - REPOSITORY_YAML_KEYS
+        if extra:
+            fail("metadata", f"repository.yaml has keys {sorted(map(str, extra))}; only the keys {sorted(REPOSITORY_YAML_KEYS)} are allowed")
+        if ry.get("url") != f"https://github.com/{REPO_SLUG}":
+            fail("metadata", f"repository.yaml url must be exactly https://github.com/{REPO_SLUG}, found {ry.get('url')!r}")
+        if "maintainer" in ry and not isinstance(ry["maintainer"], str):
+            fail("metadata", "repository.yaml maintainer must be a plain string")
+    if not any(f.startswith("metadata:") for f in failures):
+        ok("metadata", "repository.yaml: only name/url/maintainer, the exact repository url, no email address")
 
 # ---------------------------------------------------------------------------- ci
 if "ci.yaml" in workflows:
