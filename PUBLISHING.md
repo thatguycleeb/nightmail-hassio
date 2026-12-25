@@ -4,11 +4,22 @@
 
 ## What is and is not verified
 
-Checked on a developer machine only: all workflow YAML parses; `actionlint` 1.7.12 (Docker image pinned by digest) is clean; `tests/check-repo.py` passes and fails on six deliberate breakages; the metadata and version-guard shell steps were run against a fake `docker`/`yq` 4.54.3; the Home Assistant app linter (the same pinned source as `lint.yaml`) was run on `nightmail/`.
+Checked on a developer machine only: all workflow YAML parses; `actionlint` 1.7.12 (Docker image pinned by digest) is clean; `tests/check-repo.py` passes and fails on six deliberate breakages; the metadata and version-guard shell steps were run against a fake `docker`/`yq` 4.54.3; the Home Assistant app linter (the same pinned source as `lint.yaml`) was run on `nightmail/` and passes.
 
 **Not verified: everything that happens on GitHub.** Triggers and `paths` filters, whether the nested reusable-workflow permissions are accepted, the pinned builder actions (build, Cosign signing, multi-arch manifest), the version guard against a real, authenticated GHCR (an anonymous `docker buildx imagetools inspect` of the missing image prints `not found`, which the guard treats as "does not exist"), the PyYAML virtualenv step, the `ubuntu-24.04-arm` runner, Dependabot reading the Dockerfile (`ARG`-based `FROM`), the 10 minute smoke suite on a runner. Expect to fix small things on the first run.
 
-Known before publishing: the app linter reports problems in `nightmail/config.yaml` (`boot: auto` is the default and "should be removed"; `watchdog` is "obsolete, use a Docker HEALTHCHECK"), so the Lint workflow will fail until that is decided. Re-run it (step 1) to see the current state.
+The app linter is expected to pass: run locally (2026-12-25, the pinned v2.21.3 source) it exits 0 with no output on `nightmail/`. It failed on the earlier `config.yaml` (`boot: auto` is the default and "should be removed"; `watchdog` is "obsolete, use the native Docker HEALTHCHECK"), which is why `config.yaml` has neither and the Dockerfile has a `HEALTHCHECK`; `tests/check-config.py` fails if either comes back. The linter reads `config.yaml` only (and `build.yaml`, which does not exist), not the Dockerfile. To run it locally, build it from the same pinned commit as `lint.yaml` (read-only downloads into a new, empty directory) and mount `nightmail/` read-only:
+
+```
+mkdir linter-src && cd linter-src
+for f in Dockerfile requirements.txt build.schema.json config.schema.json lint.py; do
+  gh api "repos/frenck/action-app-linter/contents/src/$f?ref=479f4f053b96ed00a83ce2c7d8f858e22475aa98" -H "Accept: application/vnd.github.raw" > "$f"
+done
+docker build -t app-linter-local .
+cd .. && docker run --rm --network none -e INPUT_PATH=/app -e INPUT_COMMUNITY=false -v "$PWD/nightmail:/app:ro" app-linter-local; echo "exit=$?"
+```
+
+Findings are printed as `::error file=...::message` lines and the exit code is 1; no output and exit 0 means it passed. Keep the commit in this command in step with `lint.yaml`.
 
 ## How the pipeline works
 
@@ -19,7 +30,7 @@ Known before publishing: the app linter reports problems in `nightmail/config.ya
 
 ## First publish (in this order)
 
-1. **Maintainer, local.** Working tree clean; `python3 -I tests/check-config.py nightmail/config.yaml && python3 -I tests/check-docs.py && python3 -I tests/check-repo.py`; `BUILD=1 tests/smoke.sh` (needs Docker, ports 18787 and 18788). Decide the linter findings above.
+1. **Maintainer, local.** Working tree clean; `python3 -I tests/check-config.py nightmail/config.yaml && python3 -I tests/check-docs.py && python3 -I tests/check-repo.py`; `BUILD=1 tests/smoke.sh` (needs Docker, ports 18787 and 18788). Run the app linter locally (above).
 2. **Owner, needs go-ahead: create the public repository** (public is required, or Home Assistant cannot pull the image): `gh repo create thatguycleeb/nightmail-hassio --public --description "Nightmail as a Home Assistant app"`.
 3. **Owner, needs go-ahead: add the remote and push** `git remote add origin https://github.com/thatguycleeb/nightmail-hassio.git`, then `git push -u origin main`. Never push the image names from your own machine first: GitHub's docs say the workflow token loses the right to push a package that was pushed by hand and not linked to the repository.
 4. **Maintainer: watch** Actions > Builder, CI, Lint. Builder should show `Read app metadata`, then `Publish <version>` with `Version guard`, `Build and push amd64/aarch64 image` and `Publish multi-arch manifest`. If Builder did not start on the first push (unverified how the `paths` filter treats a first push), start it: Actions > Builder > Run workflow on `main`. If the guard says `Could not tell whether ... exists`, nothing has been published: run it by hand with `force` ticked (safe now, no image exists).

@@ -78,7 +78,7 @@ FACT_STRINGS = [
     ('"is not a string"', "rootfs", "is not a string"),
     ("`method_required`", "rootfs", "method_required"),
     ("`http://127.0.0.1:8787`", "rootfs", "NM_DEFAULT_PUBLIC_URL=http://127.0.0.1:8787"),
-    ("`/health/ready`", "config", "/health/ready"),
+    ("`/health/ready`", "dockerfile", "http://127.0.0.1:8787/health/ready"),
     ("`https://` URL", "rootfs", "It must be an https:// URL"),
     ("It must not be empty", "rootfs", "and must not be empty"),
     ("single spaces", "rootfs", "separated by single spaces"),
@@ -100,6 +100,12 @@ FACT_VALUES = [
     (r"PostgreSQL (\d+)", "dockerfile", r"postgresql(\d+)\b"),
     (r"`backup: (\w+)`", "config", r"^backup: (\w+)"),
     (r"single spaces \(no tabs or double spaces, at most (\d+) characters", "rootfs", r"and at most (\d+) characters\. Leave it empty"),
+    # the Docker health check (Dockerfile HEALTHCHECK), compared as numbers of seconds
+    (r"at an interval of (\d+) seconds(?= \(at an interval)", "dockerfile", r"^HEALTHCHECK .*--interval=(\d+)s\b"),
+    (r"at an interval of (\d+) seconds until the first success", "dockerfile", r"^HEALTHCHECK .*--start-interval=(\d+)s\b"),
+    (r"longer than (\d+) seconds counts as failed", "dockerfile", r"^HEALTHCHECK .*--timeout=(\d+)s\b"),
+    (r"after (\d+) failed checks in a row", "dockerfile", r"^HEALTHCHECK .*--retries=(\d+)\b"),
+    (r"first (\d+) seconds after a start are not counted", "dockerfile", r"^HEALTHCHECK .*--start-period=(\d+)s\b"),
 ]
 
 failures = []

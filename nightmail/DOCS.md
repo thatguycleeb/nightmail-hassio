@@ -103,7 +103,7 @@ Edit options on the Configuration tab. Save, then restart the app: options are r
 
 The app listens on port 8787 (TCP, plain HTTP). It is exposed on host port 8787 by default; you can change the host port in the Network section of the Configuration tab. Point your reverse proxy or tunnel at `http://<your Home Assistant host>:8787` and publish it under the address you put in `public_url`.
 
-Two health endpoints exist: `/health` (is the process up) and `/health/ready` (also checks the database; answers 503 if it is down). The app declares `/health/ready` for the Home Assistant watchdog. The watchdog is an optional switch on the Info tab.
+Two health endpoints exist: `/health` (is the process up) and `/health/ready` (also checks the database; answers 503 if it is down). The image carries a Docker health check on `/health/ready`: Docker runs it at an interval of 30 seconds (at an interval of 5 seconds until the first success), a check that takes longer than 10 seconds counts as failed, and after 3 failed checks in a row the app is reported unhealthy. Failed checks during the first 300 seconds after a start are not counted, so a slow first start (about 450 database migrations on weak hardware) is never reported as unhealthy. Home Assistant reads this state; there is no setting for it in the app. The Watchdog switch on the app's Info tab is what lets Home Assistant restart an app that stops, crashes or is reported unhealthy; it is off unless you turn it on, and whether it restarts this app when it is unhealthy was read from the Supervisor source and not verified on a real Home Assistant (see the end of this page). A check is one request to `/health/ready`. Nightmail logs only about one in ten fast, successful requests (a slow or failed one is always logged), so the check adds about one log line every five minutes; the idle rate below did not change when it was measured (119.7 lines a minute with the check, 119.3 without, over three minutes each).
 
 Behind a tunnel or proxy, all visitors reach Nightmail from one address: the server does not trust `X-Forwarded-For`. Requests to the sign-in paths are limited to 40 per minute per client address, so with a proxy this limit may be shared by everyone, and several tabs or users signing in at once may be throttled. This has not been tested in this setup.
 
@@ -207,7 +207,7 @@ The sign-in watcher logs a line for each new or changed refused sign-in (format 
 ```
 <!-- quote:END -->
 
-**Startup problems.** If a setting is wrong or data is missing, the app halts with an `ERROR:` line and the container stops (if you turned Watchdog on, Home Assistant may restart it and the error repeats). Only the first problem found is reported, so after fixing one you may see the next. Common ones:
+**Startup problems.** If a setting is wrong or data is missing, the app halts with an `ERROR:` line and the container stops (if you turned the Watchdog switch on, Home Assistant may start it again, and the error repeats until you fix the setting). Only the first problem found is reported, so after fixing one you may see the next. Common ones:
 
 <!-- quote:START -->
 ```text
@@ -256,12 +256,12 @@ Home Assistant shows an update on the app's page; updates are manual unless you 
 
 ## What has and has not been verified
 
-**Verified** on a local Docker host (amd64), by an automated suite of several hundred checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer`, `default_ses_region`, `account_required_acr` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, and that sign-in start answers 503 while no client is configured.
+**Verified** on a local Docker host (amd64), by an automated suite of several hundred checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer`, `default_ses_region`, `account_required_acr` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, the Docker health check (declared in the image, healthy after a first start, unhealthy while the database does not answer, healthy again afterwards, and no restart in between), and that sign-in start answers 503 while no client is configured.
 
 **Not verified:**
 
 - Signing in with a real OIDC issuer. It is unknown whether the hosted issuer `account.anoma.ly` accepts a client registration from a self-hosted installation. If it does not, use your own issuer, such as Authentik, Keycloak or Authelia. None of them has been tested.
-- The real Home Assistant Supervisor: options written through the UI, the watchdog, cold backups, restoring a backup, updates.
+- The real Home Assistant Supervisor: options written through the UI, how it shows the Docker health state (starting, unhealthy) and what the Watchdog switch does with an unhealthy app, cold backups, restoring a backup, updates.
 - `aarch64`, slow hardware (start and stop times were measured only on a fast machine), and a start with a lot of stored data.
 - Real Amazon SES sending, and a simulated send through the API: no email was sent in any test.
 - Running behind a tunnel or reverse proxy, including the sign-in rate limit.

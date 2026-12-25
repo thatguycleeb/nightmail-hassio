@@ -15,6 +15,6 @@ Initial release.
 - Simulated sending by default. Real Amazon SES sending is switched on with `enable_live_ses`, `aws_access_key_id`, `aws_secret_access_key` and `default_ses_region`; it has not been tested.
 - All state under `/data`. Secrets are generated on the first start and never regenerated; the app refuses to start if the database exists but the root secret is missing.
 - `backup: cold`: the app is stopped while Home Assistant takes a backup. Stopping waits for the worker before PostgreSQL shuts down (stop timeout 60 seconds).
-- Health endpoints `/health` and `/health/ready` (used for the optional watchdog).
+- Health endpoints `/health` and `/health/ready`, and a Docker health check on `/health/ready` (interval 30 s, 5 s until the first success, start period 300 s, 3 failures). The `config.yaml` has no `watchdog` URL (obsolete) and no `boot` key (its default is `auto`): the Home Assistant app linter rejects both. Home Assistant's optional Watchdog switch can restart an unhealthy app; not verified on a real Supervisor.
 - Startup validation: an invalid `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer` (must be https), `default_ses_region` (lower-case region name, not empty) or `account_required_acr` (single spaces, at most 512 characters) stops the app with one `ERROR:` line instead of crash-looping.
 - Verified on a local Docker host only: not yet tested on a real Home Assistant Supervisor, with a real OIDC issuer, on `aarch64` or with real Amazon SES.

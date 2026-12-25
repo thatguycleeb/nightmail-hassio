@@ -15,7 +15,7 @@ pushed, and nothing has been tested on a real Home Assistant Supervisor or with 
 - Verified: building the image and running it on a local Docker host (amd64) with an automated suite of several
   hundred checks: first start, restarts, ordered shutdown, secrets handling, the sign-in setup helpers, option
   validation, the database, S3 storage and the health endpoints.
-- Not verified: signing in with a real OIDC issuer, the real Supervisor (options, watchdog, cold backups, restore,
+- Not verified: signing in with a real OIDC issuer, the real Supervisor (options, the Docker health state and the Watchdog switch, cold backups, restore,
   updates), `aarch64`, slow hardware, and any real or simulated mail sending.
 
 The full list is in the section "What has and has not been verified" of [`nightmail/DOCS.md`](nightmail/DOCS.md).
@@ -57,8 +57,10 @@ To build the image only: `docker buildx build --platform linux/amd64 --load -t n
     repository.yaml     repository name, address and maintainer, read by Home Assistant
     nightmail/          the app: config.yaml, Dockerfile, DOCS.md, README.md, CHANGELOG.md, translations/,
                         icon.png, logo.png, rootfs/ (s6 services and init scripts)
-    tests/              smoke.sh (Docker suite), check-config.py, check-docs.py, helper scripts
+    tests/              smoke.sh (Docker suite), check-config.py, check-docs.py, check-repo.py, helper scripts
     tools/              make-icons.py
+    .github/            workflows (builder, build-app, ci, lint) and dependabot.yml
+    PUBLISHING.md       maintainer runbook for the first publish, releases, upstream bumps and rollback
     LICENSE             MIT license of this repository
     NOTICE.md           licenses of the software the image contains
 
