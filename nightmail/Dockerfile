@@ -52,6 +52,11 @@ RUN bun install --frozen-lockfile --production
 # ---------------------------------------------------------------------------
 FROM ${BUILD_FROM}
 
+# The Home Assistant builder passes BUILD_VERSION (the app version); a plain `docker build` leaves it empty. Docker
+# counts every ARG declared before a RUN in that RUN's cache key, so a new app version re-runs the `apk add` below and
+# installs the packages Alpine has then, instead of reusing the layer cached by the previous release.
+ARG BUILD_VERSION
+
 # postgresql17-contrib is required: migration 065 runs CREATE EXTENSION pg_trgm.
 RUN apk add --no-cache nodejs postgresql17 postgresql17-contrib garage jq \
     && addgroup -S -g 10001 nightmail \
@@ -67,6 +72,9 @@ COPY --from=build           --chmod=u=rwX,go=rX /src/api/generated  /opt/nightma
 COPY --from=src             --chmod=u=rwX,go=rX /api/package.json   /opt/nightmail/package.json
 # Upstream's MIT license text, which its terms require to accompany the code (documented in NOTICE.md).
 COPY --from=src             --chmod=u=rwX,go=rX /LICENSE            /opt/nightmail/LICENSE
+# NOTICE.md lists the third-party software in the image; the AGPL-3.0 text is Garage's license (see NOTICE.md).
+COPY                        --chmod=u=rwX,go=rX NOTICE.md                /opt/nightmail/NOTICE.md
+COPY                        --chmod=u=rwX,go=rX licenses/AGPL-3.0.txt    /opt/nightmail/licenses/AGPL-3.0.txt
 COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightmail/node_modules
 
 WORKDIR /opt/nightmail
@@ -89,10 +97,13 @@ EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --start-interval=5s --retries=3 CMD curl -fsS -o /dev/null http://127.0.0.1:8787/health/ready || exit 1
 
 ARG NIGHTMAIL_REF
+# The licenses label is an SPDX expression for the software NOTICE.md lists: this packaging, Nightmail, Node.js and jq
+# (MIT), Garage (AGPL-3.0-only), PostgreSQL (PostgreSQL) and the Home Assistant base image (Apache-2.0). NOTICE.md does
+# not itemise every Alpine package.
 LABEL \
     org.opencontainers.image.title="Home Assistant App: Nightmail" \
     org.opencontainers.image.description="Nightmail (self-hosted Amazon SES email platform) with built-in PostgreSQL and Garage S3 storage." \
     org.opencontainers.image.source="https://github.com/thatguycleeb/nightmail-hassio" \
-    org.opencontainers.image.licenses="MIT" \
+    org.opencontainers.image.licenses="MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0" \
     io.nightmail-hassio.upstream.source="https://github.com/anomalyco/nightmail" \
     io.nightmail-hassio.upstream.revision="${NIGHTMAIL_REF}"
