@@ -781,6 +781,7 @@ ALG_CASES=(
     '{"account_id_token_alg":"RS256 "}|1 '
     '{"account_id_token_alg":"ES256\n"}|1 '
     '{"account_id_token_alg":"ES256 RS256"}|1 '
+    '{"account_id_token_alg":"ES\u0000256"}|1 '
     '{"account_id_token_alg":"ES256,RS256"}|1 '
     '{"account_id_token_alg":"   "}|1 '
     '{"account_id_token_alg":256}|1 '
@@ -789,7 +790,7 @@ ALG_CASES=(
 )
 ALG_GOT=$(for row in "${ALG_CASES[@]}"; do printf '%s\n' "${row%%|*}"; done | docker run --rm -i --network none --entrypoint bash "$IMAGE" -c 'while IFS= read -r line; do printf "%s" "$line" >/tmp/o.json; NM_OPTIONS=/tmp/o.json bash -c "source /usr/lib/nightmail/lib.sh; nm_resolve_id_token_alg; echo \"\$? \$NM_ID_TOKEN_ALG\""; done')
 ALG_WANT=$(for row in "${ALG_CASES[@]}"; do printf '%s\n' "${row#*|}"; done)
-check "resolver: ${#ALG_CASES[@]} options documents (missing/null/empty/ES256/RS256 accepted; HS256, rs256, es256, ES384, leading or trailing space, trailing newline, two values, whitespace only, number, boolean, list rejected) give exactly the expected result" test "$ALG_GOT" = "$ALG_WANT"
+check "resolver: ${#ALG_CASES[@]} options documents (missing/null/empty/ES256/RS256 accepted; HS256, rs256, es256, ES384, leading or trailing space, trailing newline, a NUL byte, two values, whitespace only, number, boolean, list rejected) give exactly the expected result" test "$ALG_GOT" = "$ALG_WANT"
 info "resolver results: $(tr '\n' ';' <<<"$ALG_GOT")"
 
 # (c) what the API/worker environment gets (scratch container, nm_export_app_env itself, fake secrets in the container's own filesystem).
@@ -830,7 +831,7 @@ expect_alg_halt() { # <label> <jq filter that sets the option> <the value as the
     code=$(timeout 90 docker wait $C 2>/dev/null)
     logs=$(docker logs $C 2>&1)
     check "$1: init halts with exit code 1 (exit ${code:-none})" test "$code" = 1
-    check "$1: the error names the option, the value and the allowed values (account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256)" test -n "$(grep -F "[nightmail] ERROR: account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else)" <<<"$logs")"
+    check "$1: the one error line names the option, the value and the allowed values, and tells the UI user to choose on the Configuration tab (the list has no empty choice): account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256 ... Choose ES256 (the default) or RS256 on the app's Configuration tab." test "$(grep -cF "[nightmail] ERROR: account_id_token_alg '$3' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): the signing algorithm your OIDC issuer uses for this client's ID tokens. Choose ES256 (the default) or RS256 on the app's Configuration tab." <<<"$logs")" = 1 -a -z "$(grep -F 'Leave it empty' <<<"$logs")"
     check "$1: no stack trace and no shell error text in the log" test -z "$(grep -E 'line [0-9]+:|Traceback|^[[:space:]]+at .*:[0-9]+:[0-9]+|unbound variable|command not found' <<<"$logs")"
     check "$1: nothing else started (no Postgres, API or worker; no /data/postgres)" test -z "$(grep -E 'starting PostgreSQL|api: starting|worker: starting' <<<"$logs")" -a "$(in_data c 'ls -d /d/postgres 2>/dev/null | wc -l')" = 0
     docker rm -f $C >/dev/null
@@ -843,6 +844,7 @@ expect_alg_halt "(l4) ' ES256' (leading space)" '.account_id_token_alg=" ES256"'
 expect_alg_halt "(l5) 'ES256 RS256' (two values)" '.account_id_token_alg="ES256 RS256"' 'ES256 RS256'
 expect_alg_halt "(l6) 'ES256' plus a newline" '.account_id_token_alg="ES256\n"' 'ES256?'
 expect_alg_halt "(l7) the number 256" '.account_id_token_alg=256' 256
+expect_alg_halt "(l8) 'ES' + a NUL byte + '256' (bash would drop the NUL and read ES256)" '.account_id_token_alg="ES\u0000256"' 'ES<NUL>256'
 
 # (e) RS256 with the client id still EMPTY: a real start. The block (the same one init prints) states RS256 and the RS256 sentence,
 # nothing is exported to the API, and nightmail-keygen agrees; an invalid value makes nightmail-keygen fail without printing a block.
@@ -862,6 +864,95 @@ check "(m) nightmail-keygen prints the RS256 line and the RS256 sentence, not th
 write_options "$WORK/c" "$(default_options https://a.example | jq -c '.account_id_token_alg="rs256"')"
 MKGBAD=$(dx -u root $C nightmail-keygen 2>&1); MKGBADRC=$?
 check "(m) nightmail-keygen with the invalid value 'rs256': exit 1, the clear error, and no registration block" test "$MKGBADRC" = 1 -a -n "$(grep -F "ERROR: account_id_token_alg 'rs256' is not valid. It must be exactly ES256 or RS256" <<<"$MKGBAD")" -a -z "$(grep -F 'SIGN-IN SETUP' <<<"$MKGBAD")"
+docker rm -f $C >/dev/null
+in_data c 'rm -rf /d/* /d/.[!.]*'
+
+# ---------------------------------------------------------------------------
+section "9c. account_issuer, default_ses_region, account_required_acr: refused at init when Nightmail itself would refuse them at startup"
+# The Supervisor's schema accepts more than Nightmail does (url takes http://, str takes anything). A bad value used to pass init and
+# then crash-loop the API and runner with a CONFIG_INVALID line that names no option. opt-check.mjs asks Nightmail's own loadConfig.
+ISS_RULE="It must be an https:// URL, for example https://account.anoma.ly or https://issuer.example/realms/main (a path is fine; http:// and any other scheme are refused by Nightmail). Set it to the address of your OIDC issuer."
+REG_RULE="It must be an AWS region name in lower case, for example us-east-1, eu-west-2 or us-gov-west-1, and must not be empty."
+ACR_RULE="It must be one or more values separated by single spaces (no tabs, no double spaces, no leading or trailing space) and at most 512 characters. Leave it empty if you do not need to require a sign-in method."
+A513=$(printf 'a%.0s' $(seq 1 513))
+A512=$(printf 'a%.0s' $(seq 1 512))
+# (a) the checker on its own, case by case (scratch container, one options document per line): "<rc> <first word of the error>"
+OPT_CASES=()
+opt_case() { # <issuer> <region> <acr> <expected "rc option">
+    OPT_CASES+=("$(jq -nc --arg i "$1" --arg r "$2" --arg a "$3" '{account_issuer:$i,default_ses_region:$r,account_required_acr:$a}')|$4")
+}
+opt_case https://account.anoma.ly us-east-1 "" "0 "
+opt_case https://issuer.example/realms/main eu-west-2 a "0 "
+opt_case https://issuer.example/realms/main/ us-gov-west-1 "a b c" "0 "
+opt_case https://account.anoma.ly ap-southeast-2 "urn:anomaly:acr:google urn:anomaly:acr:github" "0 "
+opt_case "" us-east-1 "" "0 "
+opt_case " https://x.example " us-east-1 " a b " "0 "
+opt_case https://x.example us-east-1 "$A512" "0 "
+opt_case http://x us-east-1 "" "1 account_issuer"
+opt_case http://issuer.example.test us-east-1 "" "1 account_issuer"
+opt_case issuer.example us-east-1 "" "1 account_issuer"
+opt_case "https://has space.example" us-east-1 "" "1 account_issuer"
+opt_case https:// us-east-1 "" "1 account_issuer"
+opt_case ftp://x.example us-east-1 "" "1 account_issuer"
+opt_case https://x.example US-EAST-1 "" "1 default_ses_region"
+opt_case https://x.example useast1 "" "1 default_ses_region"
+opt_case https://x.example us-east "" "1 default_ses_region"
+opt_case https://x.example us-east-12 "" "1 default_ses_region"
+opt_case https://x.example "" "" "1 default_ses_region"
+opt_case https://x.example us-east-1 "a  b" "1 account_required_acr"
+opt_case https://x.example us-east-1 "$A513" "1 account_required_acr"
+opt_case https://x.example us-east-1 $'a\tb' "1 account_required_acr"
+opt_case https://x.example us-east-1 $'a\nb' "1 account_required_acr"
+opt_case https://x.example us-east-1 $'a\xc2\xa0b' "1 account_required_acr"
+opt_case http://x US-EAST-1 "a  b" "1 account_issuer"
+OPT_GOT=$(for row in "${OPT_CASES[@]}"; do printf '%s\n' "${row%%|*}"; done | docker run --rm -i --network none --entrypoint bash "$IMAGE" -c 'while IFS= read -r line; do printf "%s" "$line" >/tmp/o.json; NM_OPTIONS=/tmp/o.json bash -c "source /usr/lib/nightmail/lib.sh; nm_check_upstream_options; echo \"\$? \${NM_UPSTREAM_OPTS_ERROR%% *}\""; done')
+OPT_WANT=$(for row in "${OPT_CASES[@]}"; do printf '%s\n' "${row##*|}"; done)
+check "checker: ${#OPT_CASES[@]} option sets (accepted: https issuer with or without a path, empty issuer and ACR, regions eu-west-2/us-gov-west-1/ap-southeast-2, ACR 'a', 'a b c', 512 characters; refused: http, no scheme, a space, https://, ftp, upper-case/short/long/empty region, double space, 513 characters, tab, newline, no-break space; the first bad option is named) give exactly the expected result" test "$OPT_GOT" = "$OPT_WANT"
+info "checker results: $(tr '\n' ';' <<<"$OPT_GOT")"
+# the check must never block a valid configuration because the check itself is broken: a helper that exits 2 -> a warning, rc 0
+printf 'process.exit(2)\n' >"$WORK/broken-opt-check.mjs"
+chmod 0644 "$WORK/broken-opt-check.mjs"
+OPT_BROKEN=$(docker run --rm --network none -v "$WORK/broken-opt-check.mjs:/usr/lib/nightmail/opt-check.mjs:ro" --entrypoint bash "$IMAGE" -c 'echo "{\"account_issuer\":\"http://x\"}" >/tmp/o.json; NM_OPTIONS=/tmp/o.json; source /usr/lib/nightmail/lib.sh; nm_check_upstream_options; echo "rc=$? warning=[$NM_UPSTREAM_OPTS_WARNING] error=[$NM_UPSTREAM_OPTS_ERROR]"')
+rm -f "$WORK/broken-opt-check.mjs"
+check "a startup check that cannot run (helper exits 2) never blocks the app: rc 0, a warning that says so, no error (got: $OPT_BROKEN)" test "$OPT_BROKEN" = 'rc=0 warning=[could not run the startup check of account_issuer, default_ses_region and account_required_acr (exit 2); continuing without it] error=[]'
+
+# (b) real init halts: exit 1, ONE exact error line naming the option, the rule and the value; nothing else started; no crash loop
+C="$PFX-c"
+expect_opt_halt() { # <label> <jq filter on the default options> <exact message after "ERROR: "> [text that must NOT be in the log]
+    local code logs
+    write_options "$WORK/c" "$(default_options https://a.example | jq -c "$2")"
+    run_container $C "$WORK/c"
+    code=$(timeout 90 docker wait $C 2>/dev/null)
+    logs=$(docker logs $C 2>&1)
+    check "$1: init halts with exit code 1 (exit ${code:-none})" test "$code" = 1
+    check "$1: the log carries exactly this error line: $3" test "$(grep -cF -- "[nightmail] ERROR: $3" <<<"$logs")" = 1
+    check "$1: no stack trace and no shell error text, no CONFIG_INVALID line, init did not complete" test -z "$(grep -E 'line [0-9]+:|Traceback|^[[:space:]]+at .*:[0-9]+:[0-9]+|unbound variable|command not found|CONFIG_INVALID|init complete' <<<"$logs")"
+    check "$1: nothing else started (no Postgres, API or worker; no /data/postgres)" test -z "$(grep -E 'starting PostgreSQL|api: starting|worker: starting|running database migrations' <<<"$logs")" -a "$(in_data c 'ls -d /d/postgres 2>/dev/null | wc -l')" = 0
+    if [[ -n ${4-} ]]; then check "$1: '$4' is not in the log" test -z "$(grep -F -- "$4" <<<"$logs")"; fi
+    docker rm -f $C >/dev/null
+    in_data c 'rm -rf /d/* /d/.[!.]*'
+}
+expect_opt_halt "(n1) account_issuer http://issuer.example.test (the Supervisor's url type accepts it)" '.account_issuer="http://issuer.example.test"' "account_issuer 'http://issuer.example.test' is not valid. $ISS_RULE"
+expect_opt_halt "(n2) account_issuer without a scheme" '.account_issuer="issuer.example"' "account_issuer 'issuer.example' is not valid. $ISS_RULE"
+expect_opt_halt "(n3) account_issuer with a space in the host" '.account_issuer="https://has space.example"' "account_issuer 'https://has space.example' is not valid. $ISS_RULE"
+expect_opt_halt "(n4) account_issuer https:// with no host" '.account_issuer="https://"' "account_issuer 'https://' is not valid. $ISS_RULE"
+expect_opt_halt "(n5) account_issuer http:// with credentials: the password is not echoed" '.account_issuer="http://user:topsecretpw@x.example"' "account_issuer 'http://***@x.example' is not valid. $ISS_RULE" topsecretpw
+expect_opt_halt "(n6) default_ses_region US-EAST-1" '.default_ses_region="US-EAST-1"' "default_ses_region 'US-EAST-1' is not valid. $REG_RULE"
+expect_opt_halt "(n7) default_ses_region useast1" '.default_ses_region="useast1"' "default_ses_region 'useast1' is not valid. $REG_RULE"
+expect_opt_halt "(n8) default_ses_region us-east" '.default_ses_region="us-east"' "default_ses_region 'us-east' is not valid. $REG_RULE"
+expect_opt_halt "(n9) default_ses_region empty" '.default_ses_region=""' "default_ses_region '' is not valid. $REG_RULE"
+expect_opt_halt "(n10) account_required_acr with a double space" '.account_required_acr="a  b"' "account_required_acr 'a  b' is not valid. $ACR_RULE"
+expect_opt_halt "(n11) account_required_acr of 513 characters (echoed cut to 60)" ".account_required_acr=\"$A513\"" "account_required_acr '${A513:0:60}...' is not valid. $ACR_RULE"
+expect_opt_halt "(n12) account_required_acr with a tab" '.account_required_acr="a\tb"' "account_required_acr 'a?b' is not valid. $ACR_RULE"
+
+# (c) unusual but valid values start for real, and the app gets exactly them (no crash loop)
+write_options "$WORK/c" "$(default_options https://a.example | jq -c '.account_issuer="https://issuer.example/realms/main" | .default_ses_region="us-gov-west-1" | .account_required_acr="a b c"')"
+run_container $C "$WORK/c"
+check "(o) issuer with a path, region us-gov-west-1, ACR 'a b c': the app starts" ready_inside $C 120
+check "(o) API env is readable (sanity for the next checks)" env_sanity $C
+check "(o) the API gets exactly those values: ACCOUNT_ISSUER, DEFAULT_SES_REGION, ACCOUNT_REQUIRED_ACR" test "$(env_value $C ACCOUNT_ISSUER),$(env_value $C DEFAULT_SES_REGION),$(env_value $C ACCOUNT_REQUIRED_ACR)" = "https://issuer.example/realms/main,us-gov-west-1,a b c"
+OLOGS=$(docker logs $C 2>&1)
+check "(o) no CONFIG_INVALID line, a single migration run (no crash loop), no startup-check warning" test -z "$(grep -E 'CONFIG_INVALID|could not run the startup check' <<<"$OLOGS")" -a "$(grep -c 'api: running database migrations' <<<"$OLOGS")" = 1
 docker rm -f $C >/dev/null
 in_data c 'rm -rf /d/* /d/.[!.]*'
 
