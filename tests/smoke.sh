@@ -767,7 +767,7 @@ check "check-config.py accepts the shipped config.yaml (account_id_token_alg: li
 # (tests/check-docs.py has its own failure proofs; this makes the whole suite fail when the docs drift from the sources).
 check "check-docs.py passes on the shipped tree (DOCS.md, README.md, CHANGELOG.md, translations agree with the sources)" python3 -I "$HERE/check-docs.py"
 # Licensing and repository metadata: upstream's license text ships inside the image (its MIT terms require the notice to accompany
-# the code; NOTICE.md documents the path), and the root files Home Assistant and GitHub read are present and carry no email address.
+# the code; nightmail/NOTICE.md documents the path), and the root files Home Assistant and GitHub read are present and carry no email address.
 repo_meta_ok() { # <repo root>: LICENSE is MIT; repository.yaml parses, has a name and an https url, and has no "@" anywhere
     python3 -I -c '
 import sys
@@ -783,6 +783,12 @@ assert isinstance(repo, dict) and repo.get("name") and str(repo.get("url", "")).
 ' "$1"
 }
 check "image carries upstream's license at /opt/nightmail/LICENSE (non-empty, first line 'MIT License', has a 'Copyright (c)' line)" docker run --rm --network none --entrypoint sh "$IMAGE" -c 'test -s /opt/nightmail/LICENSE && head -n 1 /opt/nightmail/LICENSE | grep -qx "MIT License" && grep -q "^Copyright (c) " /opt/nightmail/LICENSE'
+# Garage is AGPL-3.0: NOTICE.md (which names the exact source locations) and the license text must travel inside the image.
+licence_files_ok() { # <image>: NOTICE.md and licenses/AGPL-3.0.txt exist, are non-empty, and say AGPL / the GNU AGPL title
+    docker run --rm --network none --entrypoint sh "$1" -c 'test -s /opt/nightmail/NOTICE.md && grep -q "AGPL" /opt/nightmail/NOTICE.md && test -s /opt/nightmail/licenses/AGPL-3.0.txt && grep -q "AGPL" /opt/nightmail/licenses/AGPL-3.0.txt && grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" /opt/nightmail/licenses/AGPL-3.0.txt'
+}
+check "image carries NOTICE.md and Garage's AGPL-3.0 license text (/opt/nightmail/NOTICE.md, /opt/nightmail/licenses/AGPL-3.0.txt: non-empty, both say AGPL)" licence_files_ok "$IMAGE"
+check "image label org.opencontainers.image.licenses is the SPDX expression NOTICE.md documents (MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0)" test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$IMAGE")" = "MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0"
 check "repository root has an MIT LICENSE and a repository.yaml with name + https url and no email address" repo_meta_ok "$ROOT"
 grep -v '^  account_id_token_alg: "list(' "$CFG" >"$CFGT/no-schema.yaml"
 grep -v '^  account_id_token_alg: "ES256"' "$CFG" >"$CFGT/no-option.yaml"
