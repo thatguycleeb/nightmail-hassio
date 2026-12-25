@@ -18,6 +18,7 @@ Fails (exit 1, one FAIL line per problem) when the docs and the product disagree
   examples    in an example region the psql table header must list the columns of the SELECT in signin.sh,
               in that order, and the prose "The columns are ..." must list the same names; the data rows and
               the row count are illustrative and are NOT checked
+  halts       every `<option> '<value>' is not valid/invalid` message in the sources is quoted in DOCS.md
   paths       every /data/... path in DOCS.md occurs in the sources (variables such as $NM_SECRETS expanded)
   links       relative markdown links exist; external links are on the ALLOWED_URLS list below
   facts       numbers and names in the prose that come from the code are compared with the code
@@ -78,6 +79,9 @@ FACT_STRINGS = [
     ("`method_required`", "rootfs", "method_required"),
     ("`http://127.0.0.1:8787`", "rootfs", "NM_DEFAULT_PUBLIC_URL=http://127.0.0.1:8787"),
     ("`/health/ready`", "config", "/health/ready"),
+    ("`https://` URL", "rootfs", "It must be an https:// URL"),
+    ("It must not be empty", "rootfs", "and must not be empty"),
+    ("single spaces", "rootfs", "separated by single spaces"),
 ]
 # Values that must be EQUAL: (regex in DOCS.md, where, regex in the code). Every capture group of the first
 # regex is compared with the same group of the second; "{1}" in the code regex stands for the first DOCS value.
@@ -95,6 +99,7 @@ FACT_VALUES = [
     (r"exposed on host port (\d+)", "config", r'"\d+/tcp": (\d+)'),
     (r"PostgreSQL (\d+)", "dockerfile", r"postgresql(\d+)\b"),
     (r"`backup: (\w+)`", "config", r"^backup: (\w+)"),
+    (r"single spaces \(no tabs or double spaces, at most (\d+) characters", "rootfs", r"and at most (\d+) characters\. Leave it empty"),
 ]
 
 failures = []
@@ -343,6 +348,19 @@ def main(app):
     elif not regions:
         fail("DOCS.md: no quoted lines found")
 
+    # every option-named "... 'value' is not valid / is invalid" halt in the sources is quoted in DOCS.md
+    halting = sorted(set(re.findall(r"([a-z_]+) '[^']*' is (?:not valid|invalid)", "\n".join(raw.values()))) |
+                     set(re.findall(r"([a-z_]+) '\$\w+' is (?:not valid|invalid)", "\n".join(raw.values()))))
+    quoted = "\n".join("\n".join(region_lines(r)) for r in regions)
+    before_cov = len(failures)
+    for name in halting:
+        if f"[nightmail] ERROR: {name} '" not in quoted:
+            fail(f"DOCS.md: the source halts the app for a bad {name} but no quoted '[nightmail] ERROR: {name} '...' line shows it")
+    if halting and len(failures) == before_cov:
+        ok(f"halts: all {len(halting)} option halts of the sources are quoted in DOCS.md ({', '.join(halting)})")
+    elif not halting:
+        fail("halts: found no option halt messages in the sources (the pattern is out of date)")
+
     # example regions: the lines before the psql table are quotes; the table header is checked against the SELECT
     before = len(failures)
     sql_text = ""
@@ -437,6 +455,24 @@ def main(app):
             fail(f"fact: DOCS.md says {dm.group(0)!r} but the {kind} says {got}")
         else:
             shown.append(dm.group(0))
+    # the short translations descriptions repeat the rules of the three options Nightmail validates
+    def source_number(pattern):
+        for text in corpus:
+            m = re.search(pattern, text)
+            if m:
+                return m.group(1)
+        return None
+
+    def tr_desc(name):
+        return " ".join(str((tr_conf.get(name) or {}).get("description", "")).split())
+
+    acr_max = source_number(r"and at most (\d+) characters\. Leave it empty")
+    if f"at most {acr_max} characters" not in tr_desc("account_required_acr"):
+        fail(f"translations/en.yaml: account_required_acr should say 'at most {acr_max} characters' (the source limit)")
+    if "https://" not in tr_desc("account_issuer"):
+        fail("translations/en.yaml: account_issuer should say that it must be an https:// URL")
+    if "must not be empty" not in tr_desc("default_ses_region"):
+        fail("translations/en.yaml: default_ses_region should say that it must not be empty")
     # architectures and the allowed algorithm values come straight from config.yaml
     am = re.search(r"\*\*Architectures:\*\*([^\n]*)", docs)
     doc_arch = set(re.findall(r"`(\w+)`", am.group(1))) if am else set()
