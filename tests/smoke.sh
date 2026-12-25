@@ -6,7 +6,7 @@
 #   IMAGE=... KEEP=1 tests/smoke.sh   other image tag / keep containers + data
 #   NM_SMOKE_PORT_A / NM_SMOKE_PORT_B host ports (defaults 18787 / 18788); NM_SMOKE_PREFIX container name prefix
 #
-# Needs python3 with PyYAML on the host for the tests/check-config.py checks (section 9b).
+# Needs python3 with PyYAML on the host for the tests/check-config.py and tests/check-docs.py checks (section 9b).
 # Fake values only. Live SES is never enabled except in one container that has
 # NO network (`--network none`) to check the env mapping and the warning.
 # Generated secrets stay inside the containers' /data volumes; values are never
@@ -749,6 +749,9 @@ CFG="$ROOT/nightmail/config.yaml"
 CFGT="$WORK/cfgtest"
 mkdir -p "$CFGT"
 check "check-config.py accepts the shipped config.yaml (account_id_token_alg: list(ES256|RS256), default ES256)" python3 -I "$HERE/check-config.py" "$CFG"
+# The documentation must agree with the code: options, defaults, quoted log/halt messages, helper commands, changelog version
+# (tests/check-docs.py has its own failure proofs; this makes the whole suite fail when the docs drift from the sources).
+check "check-docs.py passes on the shipped tree (DOCS.md, README.md, CHANGELOG.md, translations agree with the sources)" python3 -I "$HERE/check-docs.py"
 grep -v '^  account_id_token_alg: "list(' "$CFG" >"$CFGT/no-schema.yaml"
 grep -v '^  account_id_token_alg: "ES256"' "$CFG" >"$CFGT/no-option.yaml"
 sed 's/"list(ES256|RS256)"/"list(ES256|PS256)"/' "$CFG" >"$CFGT/other-choices.yaml"
