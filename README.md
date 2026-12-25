@@ -9,8 +9,10 @@ This repository is not affiliated with the Nightmail authors or with the Home As
 
 ## Status
 
-Prepared and not yet published: at the time of writing this repository has no remote, no container image has been
-pushed, and nothing has been tested on a real Home Assistant Supervisor or with a real OIDC sign-in provider.
+As of 2026-12-25 nothing has been tested on a real Home Assistant Supervisor or with a real OIDC sign-in provider.
+Whether the container image has been published yet is not recorded in this file: look at the Packages of this
+repository on GitHub (the publishing steps are in [`PUBLISHING.md`](PUBLISHING.md)); without a published image the app
+cannot be installed.
 
 - Verified: building the image and running it on a local Docker host (amd64) with an automated suite of several
   hundred checks: first start, restarts, ordered shutdown, secrets handling, the sign-in setup helpers, option
@@ -45,6 +47,8 @@ are fake, and no mail is sent.
     BUILD=1 tests/smoke.sh               # build nightmail-hassio:phase3 (amd64) and run the whole suite
     python3 -I tests/check-config.py     # config.yaml against the Supervisor's option rules, and the image name
     python3 -I tests/check-docs.py       # DOCS.md, README.md, CHANGELOG.md and translations against the sources
+    python3 -I tests/check-repo.py       # the repository metadata and the GitHub workflows
+    python3 -I tests/check-repo-selftest.py   # proves check-repo.py fails on each deliberate breakage (needs git)
 
 The suite's default image tag is `nightmail-hassio:phase3`, a name from the development phases; set `IMAGE=...` to use
 another tag, and `NM_SMOKE_PORT_A` / `NM_SMOKE_PORT_B` if its default host ports (18787, 18788) are taken.
@@ -56,13 +60,15 @@ To build the image only: `docker buildx build --platform linux/amd64 --load -t n
 
     repository.yaml     repository name, address and maintainer, read by Home Assistant
     nightmail/          the app: config.yaml, Dockerfile, DOCS.md, README.md, CHANGELOG.md, translations/,
-                        icon.png, logo.png, rootfs/ (s6 services and init scripts)
-    tests/              smoke.sh (Docker suite), check-config.py, check-docs.py, check-repo.py, helper scripts
+                        icon.png, logo.png, rootfs/ (s6 services and init scripts), NOTICE.md (licenses of the
+                        software the image contains; also in the image), licenses/AGPL-3.0.txt (Garage's license)
+    tests/              smoke.sh (Docker suite), check-config.py, check-docs.py, check-repo.py,
+                        check-repo-selftest.py (breaks a copy of the tree on purpose and requires check-repo.py to
+                        fail), helper scripts
     tools/              make-icons.py
     .github/            workflows (builder, build-app, ci, lint) and dependabot.yml
     PUBLISHING.md       maintainer runbook for the first publish, releases, upstream bumps and rollback
     LICENSE             MIT license of this repository
-    NOTICE.md           licenses of the software the image contains
 
 ## License and credit
 
@@ -72,4 +78,4 @@ license in [`LICENSE`](LICENSE).
 Nightmail itself is the work of its upstream authors and is MIT licensed (copyright Anomaly Innovations, Inc.).
 The image builds it from one pinned upstream commit without changes to its source, and carries upstream's license
 text at `/opt/nightmail/LICENSE`. The other software in the image (the Home Assistant base image, Node.js,
-PostgreSQL, Garage, jq) keeps its own license: see [`NOTICE.md`](NOTICE.md). Note that Garage is AGPL-3.0.
+PostgreSQL, Garage, jq) keeps its own license: see [`nightmail/NOTICE.md`](nightmail/NOTICE.md). Note that Garage is AGPL-3.0.

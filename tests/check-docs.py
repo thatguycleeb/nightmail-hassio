@@ -37,7 +37,8 @@ Put them in a fenced block inside a quote region. For each non-blank line in the
     only "..." may skip other text. So a line cannot be assembled from fragments of different source lines.
 
 WHAT THIS DOES NOT CHECK (read the docs yourself when you change these):
-  - upstream facts and numbers that are not in this repository: the 40 requests/minute sign-in limit, the 7 day
+  - upstream facts and numbers that are not in this repository: the Supervisor's 120 second startup timeout (read from
+    supervisor/apps/app.py, STARTUP_TIMEOUT), the 40 requests/minute sign-in limit, the 7 day
     session, outcome names other than method_required, JOB_DRAIN, CONFIG_INVALID, Origin/X-Forwarded-For behaviour,
     what Nightmail does in simulated mode;
   - measurements and test counts: "about 411 checks", memory, log volume;
