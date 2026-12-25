@@ -1,0 +1,185 @@
+name: Builder
+
+# Builds the app image for every architecture in nightmail/config.yaml.
+#   pull_request        build only, nothing is pushed (read-only token, no secrets)
+#   push to main        build and publish (see publish below), only for files that end up in the image
+#   workflow_dispatch   on main: publish; on any other branch: build only
+#
+# Image name and version come from nightmail/config.yaml (`image`, `version`); nothing is hard-coded here.
+# Why two paths (build / publish) instead of one job: the permissions of a job cannot depend on the event,
+# and a reusable workflow cannot raise the permissions of the job that calls it. So the pull request build
+# lives in this file with `contents: read`, and everything that needs `packages: write` lives in
+# build-app.yaml, which only the `publish` job below calls.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - nightmail/config.yaml
+      - nightmail/Dockerfile
+      - nightmail/rootfs/**
+      - .github/workflows/builder.yaml
+      - .github/workflows/build-app.yaml
+  push:
+    branches:
+      - main
+    # Only what ends up in the image (the Dockerfile copies rootfs; config.yaml carries the version and labels).
+    # DOCS, README, CHANGELOG, translations, icons and the workflows themselves do not publish: a version is
+    # immutable, so a push that does not change the image must not run into the version guard.
+    paths:
+      - nightmail/config.yaml
+      - nightmail/Dockerfile
+      - nightmail/rootfs/**
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even if this version already exists in the registry (replaces the released tag; see PUBLISHING.md)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Pull request builds replace each other. Publishing never cancels a running publish (it would leave a
+# half-published version); a second publish waits for the first.
+concurrency:
+  group: builder-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  init:
+    name: Read app metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      architectures: ${{ steps.app.outputs.architectures }}
+      description: ${{ steps.app.outputs.description }}
+      image: ${{ steps.app.outputs.image }}
+      image_name: ${{ steps.app.outputs.image_name }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      name: ${{ steps.app.outputs.name }}
+      registry_prefix: ${{ steps.app.outputs.registry_prefix }}
+      url: ${{ steps.app.outputs.url }}
+      version: ${{ steps.app.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # yq (mikefarah, v4) is preinstalled on ubuntu-24.04 runners. Values go into step outputs only after
+      # they pass a strict check, and are never pasted into a shell script.
+      - name: Read nightmail/config.yaml
+        id: app
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          cfg=nightmail/config.yaml
+          fail() { echo "::error file=${cfg}::$*"; exit 1; }
+          get() { yq e -N "$1" "$cfg"; }
+
+          owner=${OWNER,,}
+          image=$(get '.image')
+          version=$(get '.version')
+          name=$(get '.name')
+          description=$(get '.description')
+          url=$(get '.url')
+          archs=$(yq e -N -o=json -I=0 '.arch' "$cfg")
+
+          image_re="^ghcr\\.io/${owner}/[a-z0-9]+([._-][a-z0-9]+)*$"
+          [[ $image =~ $image_re ]] || fail "'image' must be ghcr.io/${owner}/<name> (no tag, no {arch}); found '${image}'"
+          [[ $version =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ && $version != null && $version != latest ]] \
+            || fail "'version' must be a valid image tag and not 'latest'; found '${version}'"
+          for field in name description; do
+            value=${!field}
+            [[ -n $value && $value != null && ! $value =~ [[:cntrl:]] ]] || fail "'${field}' must be a single line"
+          done
+          if [[ $url == null ]]; then url=""; fi
+          [[ ! $url =~ [[:cntrl:]] ]] || fail "'url' must be a single line"
+          [[ $archs =~ ^\[(\"[a-z0-9]+\")(,\"[a-z0-9]+\")*\]$ ]] || fail "'arch' must be a list of architectures; found '${archs}'"
+
+          {
+            echo "architectures=${archs}"
+            echo "description=${description}"
+            echo "image=${image}"
+            echo "image_name=${image##*/}"
+            echo "name=${name}"
+            echo "registry_prefix=${image%/*}"
+            echo "url=${url}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Image ${image}, version ${version}, architectures ${archs}"
+
+      - name: Prepare build matrix
+        id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ steps.app.outputs.architectures }}
+          image-name: ${{ steps.app.outputs.image_name }}
+          registry-prefix: ${{ steps.app.outputs.registry_prefix }}
+
+  # Build only: nothing is pushed and nothing is signed. Read-only token.
+  build:
+    name: Build ${{ matrix.arch }} image (not published)
+    needs: init
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Dockerfile fetches the pinned upstream commit with BuildKit (`ADD <git url>#<sha>`), which needs
+      # outbound network on the runner; build-image sets up Docker Buildx.
+      - name: Build image
+        uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ github.token }}
+          context: ./nightmail
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.init.outputs.version }}
+            latest
+          labels: |
+            io.hass.type=app
+            io.hass.name=${{ needs.init.outputs.name }}
+            io.hass.description=${{ needs.init.outputs.description }}
+            ${{ needs.init.outputs.url && format('io.hass.url={0}', needs.init.outputs.url) || '' }}
+          push: "false"
+          version: ${{ needs.init.outputs.version }}
+
+  # Build, push and sign. The only job here with write permissions; it exists only on main of the real repository.
+  publish:
+    name: Publish ${{ needs.init.outputs.version }}
+    needs: init
+    if: >-
+      github.repository == 'thatguycleeb/nightmail-hassio' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: read
+      id-token: write # keyless Cosign signing in build-image and publish-multi-arch-manifest (Cosign is on by default)
+      packages: write # push to ghcr.io/thatguycleeb/*
+    uses: ./.github/workflows/build-app.yaml
+    with:
+      architectures: ${{ needs.init.outputs.architectures }}
+      description: ${{ needs.init.outputs.description }}
+      force: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}
+      image_name: ${{ needs.init.outputs.image_name }}
+      matrix: ${{ needs.init.outputs.matrix }}
+      name: ${{ needs.init.outputs.name }}
+      registry_prefix: ${{ needs.init.outputs.registry_prefix }}
+      url: ${{ needs.init.outputs.url }}
+      version: ${{ needs.init.outputs.version }}

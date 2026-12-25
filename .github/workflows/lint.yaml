@@ -1,0 +1,37 @@
+name: Lint
+
+# Frenck's Home Assistant app linter: validates nightmail/config.yaml (and build.yaml, if one ever exists)
+# against the Supervisor's schema. Weekly, because the linter's rules follow Home Assistant releases.
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint nightmail/config.yaml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The repository was renamed from frenck/action-addon-linter; the old name still redirects.
+      - name: Run the Home Assistant app linter
+        uses: frenck/action-app-linter@479f4f053b96ed00a83ce2c7d8f858e22475aa98 # v2.21.3
+        with:
+          path: ./nightmail

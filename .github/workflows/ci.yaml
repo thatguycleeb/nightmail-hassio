@@ -1,0 +1,76 @@
+name: CI
+
+# Our own checks (the Home Assistant example has none): the static checkers, then the full Docker smoke suite.
+# Nothing here pushes, signs or needs a secret.
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static:
+    name: Static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The checkers need PyYAML. A virtualenv with a pinned release avoids relying on what the runner image
+      # ships (and the system Python there refuses a plain pip install). Not run on a real runner yet.
+      - name: Install PyYAML
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Check config.yaml against the Supervisor schema rules
+        run: python3 -I tests/check-config.py nightmail/config.yaml
+
+      - name: Check the docs against the sources
+        run: python3 -I tests/check-docs.py
+
+      - name: Check the repository and the workflows
+        run: python3 -I tests/check-repo.py
+
+  smoke:
+    name: Smoke suite (amd64)
+    needs: static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PyYAML
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      # About 10 minutes. Builds the image (BuildKit fetches the pinned upstream commit from GitHub), then runs
+      # the containers on host ports 18787 and 18788; the suite removes its own containers.
+      - name: Build the image and run tests/smoke.sh
+        run: BUILD=1 tests/smoke.sh "$RUNNER_TEMP/smoke"

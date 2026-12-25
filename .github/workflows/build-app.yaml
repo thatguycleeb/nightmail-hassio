@@ -1,0 +1,142 @@
+name: Build app
+
+# Reusable: the publishing half of the builder. Called only by the `publish` job of builder.yaml, which holds
+# the event/branch conditions. Every job here repeats the repository guard, so the workflow stays inert in a fork.
+# The workflow's GITHUB_TOKEN is available here as github.token; no secrets are passed in.
+
+on:
+  workflow_call:
+    inputs:
+      architectures:
+        description: JSON array of architectures from config.yaml
+        required: true
+        type: string
+      description:
+        required: true
+        type: string
+      force:
+        description: Skip the version guard (workflow_dispatch only)
+        required: true
+        type: boolean
+      image_name:
+        description: Image name without registry, e.g. app-nightmail
+        required: true
+        type: string
+      matrix:
+        description: JSON build matrix from prepare-multi-arch-matrix
+        required: true
+        type: string
+      name:
+        required: true
+        type: string
+      registry_prefix:
+        description: Registry and namespace, e.g. ghcr.io/thatguycleeb
+        required: true
+        type: string
+      url:
+        required: false
+        type: string
+        default: ""
+      version:
+        description: Image tag, from config.yaml
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # A released version is immutable: Home Assistant pulls the tag that equals `version`, and users who
+  # already have it would never see a change. Read-only registry query.
+  guard:
+    name: Version guard
+    if: github.repository == 'thatguycleeb/nightmail-hassio'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    steps:
+      - name: Refuse to overwrite a released version
+        env:
+          FORCE: ${{ inputs.force }}
+          IMAGE: ${{ inputs.registry_prefix }}/${{ inputs.image_name }}
+          OWNER: ${{ github.repository_owner }}
+          TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${VERSION}"
+          if [[ $FORCE == true ]]; then
+            echo "::warning::force is set: the version guard is skipped, ${ref} may be replaced"
+            exit 0
+          fi
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$OWNER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
+            echo "::error::${ref} already exists. A released version is immutable: bump 'version' in nightmail/config.yaml and add a CHANGELOG entry, or run this workflow by hand with force=true."
+            exit 1
+          elif [[ $result == *"${ref}: not found"* || $result == *"manifest unknown"* || $result == *"MANIFEST_UNKNOWN"* || $result == *"NAME_UNKNOWN"* ]]; then
+            echo "${ref} does not exist yet: publishing"
+          else
+            printf '%s\n' "$result" >&2
+            echo "::error::Could not tell whether ${ref} exists. Nothing was published. If this is the very first publish, run the workflow by hand with force=true."
+            exit 1
+          fi
+
+  build:
+    name: Build and push ${{ matrix.arch }} image
+    needs: guard
+    if: github.repository == 'thatguycleeb/nightmail-hassio'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # Cosign signs the pushed image with the job's OIDC token
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and push image
+        uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ github.token }}
+          context: ./nightmail
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ inputs.version }}
+            latest
+          labels: |
+            io.hass.type=app
+            io.hass.name=${{ inputs.name }}
+            io.hass.description=${{ inputs.description }}
+            ${{ inputs.url && format('io.hass.url={0}', inputs.url) || '' }}
+          push: "true"
+          version: ${{ inputs.version }}
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: build
+    if: github.repository == 'thatguycleeb/nightmail-hassio'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write # Cosign signs the manifest
+      packages: write
+    steps:
+      - name: Publish multi-arch manifest
+        uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ inputs.architectures }}
+          container-registry-password: ${{ github.token }}
+          image-name: ${{ inputs.image_name }}
+          image-tags: |
+            ${{ inputs.version }}
+            latest
+          registry-prefix: ${{ inputs.registry_prefix }}

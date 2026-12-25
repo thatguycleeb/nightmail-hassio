@@ -1,0 +1,25 @@
+# Keeps the SHA-pinned actions and the Dockerfile base images current. Version updates are proposed as pull
+# requests only: nothing merges itself. The 14 day cooldown keeps a freshly published (or hijacked) release
+# out of reach for two weeks.
+#
+# Not tracked on purpose: NIGHTMAIL_REF in nightmail/Dockerfile (the pinned upstream commit is bumped by hand,
+# with the re-verification described in PUBLISHING.md).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: /nightmail
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
