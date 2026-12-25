@@ -16,4 +16,5 @@ Initial release.
 - All state under `/data`. Secrets are generated on the first start and never regenerated; the app refuses to start if the database exists but the root secret is missing.
 - `backup: cold`: the app is stopped while Home Assistant takes a backup. Stopping waits for the worker before PostgreSQL shuts down (stop timeout 60 seconds).
 - Health endpoints `/health` and `/health/ready` (used for the optional watchdog).
+- Startup validation: an invalid `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer` (must be https), `default_ses_region` (lower-case region name, not empty) or `account_required_acr` (single spaces, at most 512 characters) stops the app with one `ERROR:` line instead of crash-looping.
 - Verified on a local Docker host only: not yet tested on a real Home Assistant Supervisor, with a real OIDC issuer, on `aarch64` or with real Amazon SES.

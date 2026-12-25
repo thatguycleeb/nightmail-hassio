@@ -88,14 +88,14 @@ Edit options on the Configuration tab. Save, then restart the app: options are r
 | Option | Default | What it does |
 |---|---|---|
 | `public_url` | empty | The https address (origin only, no path) you use in the browser. It sets the sign-in callback and what Nightmail accepts as the origin of requests. Empty falls back to `http://127.0.0.1:8787` with a warning on every start, and sign-in then cannot work. An invalid value stops the app. |
-| `account_issuer` | `https://account.anoma.ly` | Address of the OIDC issuer. Nightmail requires https. The default is the hosted sign-in service of Nightmail's authors. Whether it accepts a self-hosted client is unknown; most people will enter their own issuer. |
+| `account_issuer` | `https://account.anoma.ly` | Address of the OIDC issuer. It must be an `https://` URL (a path is fine); anything else stops the app at start. The default is the hosted sign-in service of Nightmail's authors. Whether it accepts a self-hosted client is unknown; most people will enter their own issuer. |
 | `account_client_id` | empty | Client ID from your issuer. While it is empty the app prints the registration block on every start and sign-in does not work. |
 | `account_client_private_key` | empty | Optional. If set, it replaces the generated sign-in key. It must be one JSON P-256 private JWK that includes a `kid`. This is a password-type option, so Home Assistant may send a hash prefix of it to an online breached-password service. Leave it empty unless you are restoring an old key. |
-| `account_required_acr` | empty | Optional. One or more `acr` values separated by spaces. If set, the issuer's ID token must carry one of them (an `acr` claim is required) or the sign-in is refused as `method_required`. Empty accepts any method. |
+| `account_required_acr` | empty | Optional. One or more `acr` values separated by single spaces (no tabs or double spaces, at most 512 characters; anything else stops the app at start). If set, the issuer's ID token must carry one of them (an `acr` claim is required) or the sign-in is refused as `method_required`. Empty accepts any method. |
 | `account_id_token_alg` | `ES256` | The algorithm your issuer signs ID tokens with for this client: `ES256` or `RS256`. It does not change how the app signs its own requests, which is always ES256. |
 | `allowed_subjects` | empty list | Who may sign in: one issuer subject per item, copied exactly from the Log tab. An item may not be empty or contain a comma. Everyone listed should be treated as a full administrator. |
 | `enable_live_ses` | `false` | Off: sending is simulated. On: Nightmail sends real email through Amazon SES. See Sending real email. |
-| `default_ses_region` | `us-east-1` | The AWS region name Nightmail uses for SES, such as `eu-west-1`. Nightmail rejects other formats when it starts. |
+| `default_ses_region` | `us-east-1` | The AWS region name Nightmail uses for SES, in lower case, such as `eu-west-1`. It must not be empty. Anything else stops the app at start. |
 | `aws_access_key_id` | empty | AWS access key for SES. Passed to Nightmail only when `enable_live_ses` is on. |
 | `aws_secret_access_key` | empty | Secret for that key. Same rule. Password-type option, so the breached-password note above applies. |
 
@@ -207,13 +207,16 @@ The sign-in watcher logs a line for each new or changed refused sign-in (format 
 ```
 <!-- quote:END -->
 
-**Startup problems.** If a setting is wrong or data is missing, the app halts with an `ERROR:` line and the container stops (if you turned Watchdog on, Home Assistant may restart it and the error repeats). Common ones:
+**Startup problems.** If a setting is wrong or data is missing, the app halts with an `ERROR:` line and the container stops (if you turned Watchdog on, Home Assistant may restart it and the error repeats). Only the first problem found is reported, so after fixing one you may see the next. Common ones:
 
 <!-- quote:START -->
 ```text
 [nightmail] ERROR: public_url '<value>' is invalid. It must be an origin only (no path, query, fragment or credentials) and either https://host[:port], or http://localhost[:port] / http://127.0.0.1[:port]. ...
 [nightmail] ERROR: allowed_subjects <what is wrong with item N>. Subjects are joined with commas upstream, so list each subject as its own non-empty item without a comma.
-[nightmail] ERROR: account_id_token_alg '<value>' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): ...
+[nightmail] ERROR: account_issuer '<value>' is not valid. It must be an https:// URL, for example https://account.anoma.ly or https://issuer.example/realms/main (a path is fine; http:// and any other scheme are refused by Nightmail). Set it to the address of your OIDC issuer.
+[nightmail] ERROR: default_ses_region '<value>' is not valid. It must be an AWS region name in lower case, for example us-east-1, eu-west-2 or us-gov-west-1, and must not be empty.
+[nightmail] ERROR: account_required_acr '<value>' is not valid. It must be one or more values separated by single spaces (no tabs, no double spaces, no leading or trailing space) and at most 512 characters. Leave it empty if you do not need to require a sign-in method.
+[nightmail] ERROR: account_id_token_alg '<value>' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): the signing algorithm your OIDC issuer uses for this client's ID tokens. Choose ES256 (the default) or RS256 on the app's Configuration tab.
 [nightmail] ERROR: the option account_client_private_key is not usable: <reason>. It must be one JSON object holding a P-256 private JWK: ...
 [nightmail] ERROR: /data/postgres holds a PostgreSQL <have> cluster but this app ships PostgreSQL <want>. Refusing to start; the data was not touched. ...
 ```
@@ -221,6 +224,9 @@ The sign-in watcher logs a line for each new or changed refused sign-in (format 
 
 - `public_url`: use an `https://host` origin without a path (also a bad port number: it must be 1 to 65535).
 - `allowed_subjects`: the message names the item number and says that it contains a comma, "is empty" or "is not a string". Fix that item.
+- `account_issuer`: enter the issuer address as `https://...`. A path is fine, `http://` and other schemes are refused.
+- `default_ses_region`: a lower-case AWS region name such as `eu-west-1`. An empty value is refused too.
+- `account_required_acr`: values separated by single spaces only, at most 512 characters, or leave it empty. Spaces at the very start or end are trimmed, not refused.
 - `account_id_token_alg`: choose `ES256` or `RS256` from the list.
 - `account_client_private_key`: fix the key (one JSON object, with `kty`, `crv` of `P-256`, `x`, `y`, `d` and a `kid`) or clear the option to use the generated key.
 - A damaged stored key file: see Recovery. A missing root secret: see Data, backups and secrets.
@@ -234,7 +240,15 @@ If `public_url` is empty, every start logs this warning:
 ```
 <!-- quote:END -->
 
-Other `CONFIG_INVALID` errors, for example a bad `default_ses_region`, come from Nightmail itself and appear in the API's JSON log lines; the app then does not become ready.
+Nightmail's own checks of `account_issuer`, `default_ses_region` and `account_required_acr` run once at the start, before anything else starts, using Nightmail's own configuration loader, so the rules are Nightmail's. If that check cannot run, the app logs this warning and carries on:
+
+<!-- quote:START -->
+```text
+[nightmail] WARNING: could not run the startup check of account_issuer, default_ses_region and account_required_acr (exit <N>); continuing without it
+```
+<!-- quote:END -->
+
+What the start does not check: `account_client_id` (any non-empty text is accepted; a wrong value only fails at your issuer when someone signs in) and the two AWS keys (a wrong key only fails when real sending starts; they are passed on only while `enable_live_ses` is on). If Nightmail still refuses its configuration for another reason, the API and the worker log a JSON line with `CONFIG_INVALID` that does not name the setting, and they keep restarting; no such case is known for the options of this app.
 
 ## Updating
 
@@ -242,7 +256,7 @@ Home Assistant shows an update on the app's page; updates are manual unless you 
 
 ## What has and has not been verified
 
-**Verified** on a local Docker host (amd64), by an automated suite of about 411 checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, and that sign-in start answers 503 while no client is configured.
+**Verified** on a local Docker host (amd64), by an automated suite of several hundred checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer`, `default_ses_region`, `account_required_acr` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, and that sign-in start answers 503 while no client is configured.
 
 **Not verified:**
 
