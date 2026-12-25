@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+r"""Proof that tests/check-repo.py catches what it claims to catch (offline; needs git and PyYAML).
+
+    python3 -I tests/check-repo-selftest.py [ROOT]      ROOT defaults to the parent of tests/
+
+For every row of MUTATIONS it copies the repository (the files git tracks, plus new files that are not ignored; the
+working tree, so uncommitted work is tested) into a fresh temporary directory, applies ONE deliberate breakage there
+(the old text must occur exactly once in the file, so a table that drifted from the files fails loudly), runs the copy's
+own tests/check-repo.py and requires exit status 1 and a FAIL line that contains the expected text. The unchanged copy
+must exit 0. A second part builds throwaway git repositories (a copy of the tree plus `git init`, with a fake
+`x@example.test` identity or a fake noreply identity) and proves the `--history` check: a wrong identity fails, the
+noreply identity passes, a mixed author/committer fails, and the output never contains an address.
+
+The real repository, its history and its git configuration are never changed. The temporary directories are removed.
+
+Known gap, not testable here: a wrong `# <tag>` comment after a pinned SHA (it needs the network to find out; see
+PUBLISHING.md). The mutations below therefore do not include it.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+
+GUARD = "if: github.repository == 'thatguycleeb/nightmail-hassio'"
+FAKE_SHA = "0123456789abcdef0123456789abcdef01234567"
+WORKFLOW_RUN = "  workflow_dispatch:\n  workflow_run:\n    workflows: [Builder]\n    types: [completed]\n\npermissions:"
+
+# (name, file, old text (exactly once), new text, text the FAIL output must contain)
+MUTATIONS = [
+    # --- caught by the first version of the checker, kept so that they stay caught
+    ("pull_request_target trigger", ".github/workflows/builder.yaml",
+     "on:\n  pull_request:\n    branches:", "on:\n  pull_request_target:\n    branches:", "uses pull_request_target"),
+    ("action pinned by tag, not SHA", ".github/workflows/lint.yaml",
+     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", "actions/checkout@v7", "is not pinned to a 40-hex commit SHA"),
+    ("top-level write permission", ".github/workflows/lint.yaml",
+     "permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: write\n\njobs:", "top-level permissions contain a write scope"),
+    ("checkout keeps credentials", ".github/workflows/lint.yaml",
+     "        with:\n          persist-credentials: false\n", "        with:\n          persist-credentials: true\n", "checkout without `persist-credentials: false`"),
+    ("${{ }} inside run:", ".github/workflows/ci.yaml",
+     "run: python3 -I tests/check-docs.py", "run: echo ${{ github.sha }} && python3 -I tests/check-docs.py", "a `run:` script contains a ${{ }} expression"),
+    ("secrets: inherit on the publish call", ".github/workflows/builder.yaml",
+     "    uses: ./.github/workflows/build-app.yaml\n    with:", "    uses: ./.github/workflows/build-app.yaml\n    secrets: inherit\n    with:", "secrets: inherit"),
+    ("write permission on a job outside the allow-list", ".github/workflows/builder.yaml",
+     "    permissions:\n      contents: read\n    outputs:", "    permissions:\n      contents: read\n      packages: write\n    outputs:", "outside the allow-list"),
+    ("repository guard removed from a write job", ".github/workflows/build-app.yaml",
+     "    needs: guard\n    if: github.repository == 'thatguycleeb/nightmail-hassio'\n", "    needs: guard\n", "`if:` must contain"),
+    ("guard names another repository", ".github/workflows/build-app.yaml",
+     "    name: Version guard\n    if: github.repository == 'thatguycleeb/", "    name: Version guard\n    if: github.repository == 'someone/", "names 'someone/nightmail-hassio'"),
+    ("image name hard-coded in a workflow", ".github/workflows/ci.yaml",
+     "# Nothing here pushes, signs or needs a secret.", "# Nothing here pushes ghcr.io/thatguycleeb/app-nightmail.", "hard-coded image name"),
+    ("changelog entry for the version missing", "nightmail/CHANGELOG.md",
+     "## 0.1.0\n", "## 0.1.1\n", "has no `## 0.1.0` entry"),
+    # --- the review's list (M2): each of these passed the first version of the checker
+    ("force input always true", ".github/workflows/builder.yaml",
+     "force: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}", "force: true", "`with: force` must be exactly"),
+    ("force no longer limited to workflow_dispatch", ".github/workflows/builder.yaml",
+     "force: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}", "force: ${{ inputs.force == true }}", "`with: force` must be exactly"),
+    ("force input defaults to true", ".github/workflows/builder.yaml",
+     "        type: boolean\n        default: false\n", "        type: boolean\n        default: true\n", "input `force` must be type boolean with default false"),
+    ("publish build no longer needs the version guard", ".github/workflows/build-app.yaml",
+     "    name: Build and push ${{ matrix.arch }} image\n    needs: guard\n", "    name: Build and push ${{ matrix.arch }} image\n", "expected exactly ['guard']"),
+    ("continue-on-error on the version guard", ".github/workflows/build-app.yaml",
+     "    name: Version guard\n", "    name: Version guard\n    continue-on-error: true\n", "`continue-on-error` is used"),
+    ("continue-on-error on a build step", ".github/workflows/ci.yaml",
+     "      - name: Build the image and run tests/smoke.sh\n", "      - name: Build the image and run tests/smoke.sh\n        continue-on-error: true\n", "`continue-on-error` is used"),
+    ("version guard exits 0 where it should refuse", ".github/workflows/build-app.yaml",
+     "            exit 1\n          elif [[ $result", "            exit 0\n          elif [[ $result", "exactly one `exit 0`"),
+    ("always() on the publish build job", ".github/workflows/build-app.yaml",
+     "    needs: guard\n    if: github.repository == 'thatguycleeb/nightmail-hassio'\n", "    needs: guard\n    if: always() && github.repository == 'thatguycleeb/nightmail-hassio'\n", "uses always()"),
+    ("`|| true` on the publish job's if", ".github/workflows/builder.yaml",
+     "github.event_name == 'workflow_dispatch')\n    permissions:", "github.event_name == 'workflow_dispatch') || true\n    permissions:", "or `|| true`"),
+    ("pull request build pushes", ".github/workflows/builder.yaml",
+     '          push: "false"', '          push: "true"', 'must have `push: "false"`'),
+    ("pull request build pushes (boolean)", ".github/workflows/builder.yaml",
+     '          push: "false"', "          push: true", 'must have `push: "false"`'),
+    ("publish build does not push", ".github/workflows/build-app.yaml",
+     '          push: "true"', '          push: "false"', 'must have `push: "true"`'),
+    ("github-script with a pull request title", ".github/workflows/lint.yaml",
+     "          path: ./nightmail\n",
+     "          path: ./nightmail\n\n      - name: Comment\n        uses: actions/github-script@" + FAKE_SHA + " # v7\n        with:\n"
+     "          script: |\n            console.log(\"${{ github.event.pull_request.title }}\")\n", "attacker-controllable"),
+    ("github.head_ref in an env value", ".github/workflows/builder.yaml",
+     "          OWNER: ${{ github.repository_owner }}", "          OWNER: ${{ github.head_ref }}", "attacker-controllable"),
+    ("github.event.* in a with value", ".github/workflows/lint.yaml",
+     "          path: ./nightmail", "          path: ${{ github.event.pull_request.head.ref }}", "attacker-controllable"),
+    ("workflow_run trigger", ".github/workflows/lint.yaml",
+     "  workflow_dispatch:\n\npermissions:", WORKFLOW_RUN, "triggers are"),
+    ("issue_comment trigger", ".github/workflows/ci.yaml",
+     "  workflow_dispatch:\n\npermissions:", "  workflow_dispatch:\n  issue_comment:\n    types: [created]\n\npermissions:", "triggers are"),
+    ("secrets.* in the pull request build", ".github/workflows/builder.yaml",
+     "container-registry-password: ${{ github.token }}", "container-registry-password: ${{ secrets.GHCR_PAT }}", "outside the publish path"),
+    ("secrets.* in the smoke job", ".github/workflows/ci.yaml",
+     '        run: BUILD=1 tests/smoke.sh "$RUNNER_TEMP/smoke"', '        env:\n          TOKEN: ${{ secrets.TOKEN }}\n        run: BUILD=1 tests/smoke.sh "$RUNNER_TEMP/smoke"', "outside the publish path"),
+    ("unknown local reusable workflow", ".github/workflows/lint.yaml",
+     "          path: ./nightmail\n", "          path: ./nightmail\n\n  extra:\n    permissions:\n      contents: read\n    uses: ./.github/workflows/other.yaml\n", "ALLOWED_LOCAL_REUSABLE"),
+    ("local action", ".github/workflows/ci.yaml",
+     "      - name: Install PyYAML\n        run: |\n          set -euo pipefail\n          python3 -m venv \"$RUNNER_TEMP/venv\"\n          \"$RUNNER_TEMP/venv/bin/pip\" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config",
+     "      - uses: ./.github/actions/extra\n\n      - name: Install PyYAML\n        run: |\n          set -euo pipefail\n          python3 -m venv \"$RUNNER_TEMP/venv\"\n          \"$RUNNER_TEMP/venv/bin/pip\" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3\n          echo \"$RUNNER_TEMP/venv/bin\" >> \"$GITHUB_PATH\"\n\n      - name: Check config",
+     "local action ./.github/actions/extra is not allowed"),
+    ("smoke suite replaced by a no-op", ".github/workflows/ci.yaml",
+     '        run: BUILD=1 tests/smoke.sh "$RUNNER_TEMP/smoke"', "        run: echo skipped", "smoke job has no step running"),
+    ("smoke job no longer waits for the static checks", ".github/workflows/ci.yaml",
+     "    name: Smoke suite (amd64)\n    needs: static\n", "    name: Smoke suite (amd64)\n", "expected exactly ['static']"),
+    ("selftest step replaced by a no-op", ".github/workflows/ci.yaml",
+     "        run: python3 -I tests/check-repo-selftest.py", "        run: echo skipped", "has no step running `python3 -I tests/check-repo-selftest.py`"),
+    ("cooldown removed from the github-actions updates", ".github/dependabot.yml",
+     "      day: monday\n    cooldown:\n      default-days: 14\n    open-pull-requests-limit: 5\n\n  - package-ecosystem: docker",
+     "      day: monday\n    open-pull-requests-limit: 5\n\n  - package-ecosystem: docker", "needs `cooldown: default-days:` of at least 14"),
+    ("cooldown shortened", ".github/dependabot.yml",
+     "    directory: /nightmail\n    schedule:\n      interval: weekly\n      day: monday\n    cooldown:\n      default-days: 14",
+     "    directory: /nightmail\n    schedule:\n      interval: weekly\n      day: monday\n    cooldown:\n      default-days: 1", "needs `cooldown: default-days:` of at least 14"),
+    ("cancel-in-progress true", ".github/workflows/builder.yaml",
+     "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\njobs:", "  cancel-in-progress: true\n\njobs:", "cancel-in-progress must be exactly"),
+    ("manual builds of other branches share the publish group", ".github/workflows/builder.yaml",
+     "|| (github.ref == 'refs/heads/main' && 'publish' || format('branch-{0}', github.ref)) }}", "|| 'publish' }}", "must not share the publish group"),
+    # --- the Dockerfile and the notices (M1, M3, L3)
+    ("ARG BUILD_VERSION missing before apk add", "nightmail/Dockerfile",
+     "ARG BUILD_VERSION\n", "ARG BUILD_VERSIONS\n", "must declare `ARG BUILD_VERSION` before its `RUN apk add`"),
+    ("licenses label says MIT only", "nightmail/Dockerfile",
+     'licenses="MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0"', 'licenses="MIT"', "licenses label names"),
+    ("NOTICE.md not copied into the image", "nightmail/Dockerfile",
+     "NOTICE.md                /opt/nightmail/NOTICE.md\n", "NOTICE.md.bak            /opt/nightmail/NOTICE.md\n", "must COPY NOTICE.md to /opt/nightmail/NOTICE.md"),
+    ("AGPL text not copied into the image", "nightmail/Dockerfile",
+     "licenses/AGPL-3.0.txt    /opt/nightmail/licenses/AGPL-3.0.txt\n", "licenses/AGPL-3.0.txt    /opt/nightmail/AGPL.txt\n", "must COPY licenses/AGPL-3.0.txt"),
+    ("AGPL text altered", "nightmail/licenses/AGPL-3.0.txt",
+     "Version 3, 19 November 2007", "Version 3, 20 November 2007", "has sha256"),
+    ("NOTICE.md no longer names the upstream tag commit", "nightmail/NOTICE.md",
+     "7b119c0b4fa58ab3cb6d5db435fe52d990f6a7aa", "0000000000000000000000000000000000000000", "does not name '7b119c0b4fa58ab3cb6d5db435fe52d990f6a7aa'"),
+    ("NOTICE.md says versions change on rebuild again", "nightmail/NOTICE.md",
+     "Every release rebuilds the image and installs", "Versions change when the image is rebuilt. Every release rebuilds the image and installs", "still says 'Versions change when the image is rebuilt'"),
+    ("README links a file that does not exist", "README.md",
+     "](nightmail/NOTICE.md)", "](NOTICE.md)", "relative link 'NOTICE.md' does not exist"),
+]
+
+
+def tree_files(root):
+    """The files git knows (tracked, or new and not ignored) that exist in the working tree, as relative paths."""
+    out = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                         check=True, capture_output=True).stdout
+    names = sorted({n.decode() for n in out.split(b"\0") if n})
+    return [n for n in names if (root / n).is_file()]
+
+
+def copy_tree(root, names, dest):
+    for n in names:
+        target = dest / n
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / n, target)
+
+
+def run_checker(tree, *flags):
+    proc = subprocess.run([sys.executable, "-I", str(tree / "tests" / "check-repo.py"), *flags, str(tree)],
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def git(tree, *args, env=None):
+    base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "PATH": os.environ.get("PATH", "")}
+    base.update(env or {})
+    subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True, env=base)
+
+
+def main():
+    failures = []
+    names = tree_files(ROOT)
+    with tempfile.TemporaryDirectory(prefix="nm-repo-selftest.") as tmp:
+        tmp = Path(tmp)
+        base = tmp / "base"
+        copy_tree(ROOT, names, base)
+
+        rc, out = run_checker(base)
+        if rc == 0:
+            print(f"ok    baseline: the unmutated copy ({len(names)} files) passes")
+        else:
+            print("FAIL  baseline: the unmutated copy does not pass:\n" + out)
+            return 1
+
+        caught = 0
+        for n, (name, rel, old, new, expect) in enumerate(MUTATIONS, 1):
+            tree = tmp / f"m{n}"
+            shutil.copytree(base, tree)
+            path = tree / rel
+            text = path.read_text(encoding="utf-8")
+            if text.count(old) != 1:
+                failures.append(name)
+                print(f"FAIL  {name}: the old text occurs {text.count(old)} times in {rel} (the table has drifted from the file)")
+                shutil.rmtree(tree)
+                continue
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            rc, out = run_checker(tree)
+            fail_lines = [l for l in out.splitlines() if l.startswith("FAIL")]
+            if rc == 1 and any(expect in l for l in fail_lines):
+                caught += 1
+                print(f"ok    caught: {name}")
+            else:
+                failures.append(name)
+                print(f"FAIL  NOT caught: {name} (exit {rc}; expected a FAIL line containing {expect!r}); FAIL lines: {fail_lines or 'none'}")
+            shutil.rmtree(tree)
+        print(f"      {caught} of {len(MUTATIONS)} mutations caught")
+
+        # ---- --history, on throwaway repositories (a copy of the tree, git init, fake identities)
+        bad = "x@example.test"
+        good = "1+thatguycleeb@users.noreply.github.com"
+        cases = [
+            # name, [(author email, committer email), ...], expected exit, text that must be in the output
+            ("wrong identity on one commit fails", [(bad, bad)], 1, "1 of 1 commits"),
+            ("noreply identity passes", [(good, good)], 0, "all 1 commits"),
+            ("noreply form without the numeric id passes", [("thatguycleeb@users.noreply.github.com",) * 2], 0, "all 1 commits"),
+            ("good author, wrong committer fails", [(good, bad)], 1, "1 of 1 commits"),
+            ("wrong author, good committer fails", [(bad, good)], 1, "1 of 1 commits"),
+            ("one wrong commit among good ones fails", [(good, good), (bad, bad), (good, good)], 1, "1 of 3 commits"),
+            ("look-alike address (suffix) fails", [(good + ".example.test",) * 2], 1, "1 of 1 commits"),
+            ("look-alike address (prefix) fails", [("x" + good,) * 2], 1, "1 of 1 commits"),
+        ]
+        for n, (name, commits, want_rc, want_text) in enumerate(cases, 1):
+            tree = tmp / f"h{n}"
+            shutil.copytree(base, tree)
+            git(tree, "init", "-q", "-b", "main")
+            git(tree, "add", "-A")
+            for i, (a, c) in enumerate(commits):
+                env = {"GIT_AUTHOR_NAME": "x", "GIT_AUTHOR_EMAIL": a, "GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": c}
+                git(tree, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", f"c{i}", env=env)
+            rc, out = run_checker(tree, "--history")
+            leak = any(a in out or c in out for a, c in commits if a != good and c != good) or bad in out
+            if rc == want_rc and want_text in out and not leak:
+                print(f"ok    history: {name}")
+            else:
+                failures.append("history: " + name)
+                print(f"FAIL  history: {name} (exit {rc}, want {want_rc}; text {want_text!r} present: {want_text in out}; address leaked: {leak})")
+            if want_rc == 1:
+                # The default run (no --history) must not look at the history at all.
+                rc0, out0 = run_checker(tree)
+                if rc0 != 0:
+                    failures.append("history off by default: " + name)
+                    print(f"FAIL  history is not off by default ({name}): exit {rc0}")
+            shutil.rmtree(tree)
+        print(f"      {len(cases)} history cases run")
+    if failures:
+        print(f"\n{len(failures)} selftest failure(s): " + "; ".join(failures))
+        return 1
+    print("\nall selftest checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -50,6 +50,11 @@ jobs:
       - name: Check the repository and the workflows
         run: python3 -I tests/check-repo.py
 
+      # Applies one deliberate breakage at a time to a copy of the tree and requires the checker above to fail with
+      # the expected message (and to pass on the unchanged copy). Needs git, which the runner image has.
+      - name: Prove the repository checker catches the breakages it claims to
+        run: python3 -I tests/check-repo-selftest.py
+
   smoke:
     name: Smoke suite (amd64)
     needs: static

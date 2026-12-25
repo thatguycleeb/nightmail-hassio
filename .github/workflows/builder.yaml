@@ -41,10 +41,11 @@ on:
 permissions:
   contents: read
 
-# Pull request builds replace each other. Publishing never cancels a running publish (it would leave a
-# half-published version); a second publish waits for the first.
+# Three groups: pull request builds replace each other; runs on main (the publish path) never cancel a running
+# publish (it would leave a half-published version) and a second publish waits for the first; a manual build of any
+# other branch has its own group per branch, so it can never take the place of a release publish that is waiting.
 concurrency:
-  group: builder-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'publish' }}
+  group: builder-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.ref == 'refs/heads/main' && 'publish' || format('branch-{0}', github.ref)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
