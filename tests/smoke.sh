@@ -752,10 +752,30 @@ check "check-config.py accepts the shipped config.yaml (account_id_token_alg: li
 # The documentation must agree with the code: options, defaults, quoted log/halt messages, helper commands, changelog version
 # (tests/check-docs.py has its own failure proofs; this makes the whole suite fail when the docs drift from the sources).
 check "check-docs.py passes on the shipped tree (DOCS.md, README.md, CHANGELOG.md, translations agree with the sources)" python3 -I "$HERE/check-docs.py"
+# Licensing and repository metadata: upstream's license text ships inside the image (its MIT terms require the notice to accompany
+# the code; NOTICE.md documents the path), and the root files Home Assistant and GitHub read are present and carry no email address.
+repo_meta_ok() { # <repo root>: LICENSE is MIT; repository.yaml parses, has a name and an https url, and has no "@" anywhere
+    python3 -I -c '
+import sys
+from pathlib import Path
+import yaml
+root = Path(sys.argv[1])
+lic = root / "LICENSE"
+assert lic.is_file() and "MIT License" in lic.read_text(), "LICENSE missing or not MIT"
+raw = (root / "repository.yaml").read_text()
+assert "@" not in raw, "repository.yaml contains an @ (an email address?)"
+repo = yaml.safe_load(raw)
+assert isinstance(repo, dict) and repo.get("name") and str(repo.get("url", "")).startswith("https://"), "repository.yaml needs name and an https url"
+' "$1"
+}
+check "image carries upstream's license at /opt/nightmail/LICENSE (non-empty, first line 'MIT License', has a 'Copyright (c)' line)" docker run --rm --network none --entrypoint sh "$IMAGE" -c 'test -s /opt/nightmail/LICENSE && head -n 1 /opt/nightmail/LICENSE | grep -qx "MIT License" && grep -q "^Copyright (c) " /opt/nightmail/LICENSE'
+check "repository root has an MIT LICENSE and a repository.yaml with name + https url and no email address" repo_meta_ok "$ROOT"
 grep -v '^  account_id_token_alg: "list(' "$CFG" >"$CFGT/no-schema.yaml"
 grep -v '^  account_id_token_alg: "ES256"' "$CFG" >"$CFGT/no-option.yaml"
 sed 's/"list(ES256|RS256)"/"list(ES256|PS256)"/' "$CFG" >"$CFGT/other-choices.yaml"
 sed 's/^  account_id_token_alg: "ES256"/  account_id_token_alg: "HS256"/' "$CFG" >"$CFGT/bad-default.yaml"
+sed 's|^image: .*|image: "ghcr.io/thatguycleeb/app-nightmail:0.1.0"|' "$CFG" >"$CFGT/bad-image.yaml"
+sed 's|^image: .*|image: "ghcr.io/someone-else/app-nightmail"|' "$CFG" >"$CFGT/other-owner.yaml"
 cfg_rejects() { # <label> <config copy> <message fixed string>
     local out rc
     out=$(python3 -I "$HERE/check-config.py" "$2" 2>&1); rc=$?
@@ -765,7 +785,9 @@ cfg_rejects "a config where the option is missing from schema" "$CFGT/no-schema.
 cfg_rejects "a config where the option is missing from options" "$CFGT/no-option.yaml" 'account_id_token_alg: missing from options'
 cfg_rejects "a config with other choices (list(ES256|PS256))" "$CFGT/other-choices.yaml" "account_id_token_alg: schema is 'list(ES256|PS256)'"
 cfg_rejects "a default that is not one of the choices (HS256)" "$CFGT/bad-default.yaml" "account_id_token_alg: default 'HS256' does not satisfy 'list(ES256|RS256)'"
-rm -f "$CFGT/no-schema.yaml" "$CFGT/no-option.yaml" "$CFGT/other-choices.yaml" "$CFGT/bad-default.yaml"
+cfg_rejects "an image name with a tag (ghcr.io/<owner>/<name>:0.1.0)" "$CFGT/bad-image.yaml" "is not ghcr.io/<owner>/<name>"
+cfg_rejects "an image whose owner differs from the owner in url" "$CFGT/other-owner.yaml" "image: owner 'someone-else' differs from the owner in url ('thatguycleeb')"
+rm -f "$CFGT/no-schema.yaml" "$CFGT/no-option.yaml" "$CFGT/other-choices.yaml" "$CFGT/bad-default.yaml" "$CFGT/bad-image.yaml" "$CFGT/other-owner.yaml"
 rmdir "$CFGT" 2>/dev/null
 
 # (b) the resolver, case by case (scratch container, no start): one options document per line, "<rc> <value>" per case.
