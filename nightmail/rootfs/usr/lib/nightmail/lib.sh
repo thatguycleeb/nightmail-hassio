@@ -54,13 +54,15 @@ nm_opt_list() {
     ' <<<"$json"
 }
 
-# nm_opt_raw <key>: like nm_opt but byte-exact (no trimming, no trailing newline), for values that must
-# match exactly. "" when unset or null; a value that is not a string prints as its JSON text, so it can
-# never match anything valid. Capture it as v=$(nm_opt_raw k; printf x); v=${v%x} to keep trailing newlines.
+# nm_opt_raw <key>: like nm_opt but exact (no trimming, no trailing newline), for values that must match
+# exactly. "" when unset or null; a value that is not a string prints as its JSON text, so it can never
+# match anything valid. A NUL byte inside a string cannot live in a bash variable (command substitution
+# would silently drop it and let "ES\u0000256" pass as "ES256"), so it is printed as the text <NUL>.
+# Capture it as v=$(nm_opt_raw k; printf x); v=${v%x} to keep trailing newlines.
 nm_opt_raw() {
     local json='{}'
     [[ -r $NM_OPTIONS ]] && json=$(<"$NM_OPTIONS")
-    jq -j --arg k "$1" '.[$k] as $v | if $v == null then "" elif ($v | type) == "string" then $v else ($v | tojson) end' <<<"$json"
+    jq -j --arg k "$1" '.[$k] as $v | if $v == null then "" elif ($v | type) == "string" then ($v | split("\u0000") | join("<NUL>")) else ($v | tojson) end' <<<"$json"
 }
 
 # nm_resolve_id_token_alg: sets NM_ID_TOKEN_ALG to the algorithm the app expects the issuer to sign ID
@@ -81,7 +83,54 @@ nm_resolve_id_token_alg() {
     esac
     NM_ID_TOKEN_ALG=
     value=${value:0:30}
-    NM_ID_TOKEN_ALG_ERROR="account_id_token_alg '${value//[^[:print:]]/?}' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): the signing algorithm your OIDC issuer uses for this client's ID tokens. Leave it empty for ES256."
+    NM_ID_TOKEN_ALG_ERROR="account_id_token_alg '${value//[^[:print:]]/?}' is not valid. It must be exactly ES256 or RS256 (upper case, nothing else): the signing algorithm your OIDC issuer uses for this client's ID tokens. Choose ES256 (the default) or RS256 on the app's Configuration tab."
+    return 1
+}
+
+# nm_safe_echo <value> [max-length]: a value made safe to print in a log line: control characters become ?,
+# the userinfo of a URL (user:password@) becomes ***, long values are cut with "...".
+nm_safe_echo() {
+    local value=$1 max=${2:-60}
+    if [[ $value =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@(.*)$ ]]; then value="${BASH_REMATCH[1]}***@${BASH_REMATCH[2]}"; fi
+    if (( ${#value} > max )); then value="${value:0:max}..."; fi
+    printf '%s' "${value//[^[:print:]]/?}"
+}
+
+# nm_check_upstream_options: account_issuer, default_ses_region and account_required_acr are validated by
+# Nightmail itself when the API and the runner start, with rules the Supervisor's schema (url / str) does
+# not have (for example the schema's url accepts http://, Nightmail needs https://). A bad value would pass
+# init and then crash-loop both processes with a CONFIG_INVALID line that names no option. opt-check.mjs
+# runs Nightmail's own loadConfig on the values the app would get, so the rules are exactly upstream's.
+# Returns 1 with NM_UPSTREAM_OPTS_ERROR set (naming the first bad option and the rule); returns 0 when all
+# are accepted, or when the check itself could not run (NM_UPSTREAM_OPTS_WARNING says so; it never blocks a
+# valid configuration). Values reach node through the environment, never argv.
+nm_check_upstream_options() {
+    local out rc=0 issuer region acr shown
+    NM_UPSTREAM_OPTS_ERROR=
+    NM_UPSTREAM_OPTS_WARNING=
+    issuer=$(nm_opt account_issuer)
+    region=$(nm_opt default_ses_region)
+    acr=$(nm_opt account_required_acr)
+    out=$(export NM_CHK_ISSUER="$issuer" NM_CHK_REGION="$region" NM_CHK_ACR="$acr"; cd /opt/nightmail && s6-setuidgid nightmail node "$NM_LIB/opt-check.mjs" 2>/dev/null) || rc=$?
+    if (( rc == 0 )); then return 0; fi
+    if (( rc != 1 )); then
+        NM_UPSTREAM_OPTS_WARNING="could not run the startup check of account_issuer, default_ses_region and account_required_acr (exit $rc); continuing without it"
+        return 0
+    fi
+    case $(head -n 1 <<<"$out") in
+        ACCOUNT_ISSUER)
+            shown=$(nm_safe_echo "$issuer" 80)
+            NM_UPSTREAM_OPTS_ERROR="account_issuer '$shown' is not valid. It must be an https:// URL, for example https://account.anoma.ly or https://issuer.example/realms/main (a path is fine; http:// and any other scheme are refused by Nightmail). Set it to the address of your OIDC issuer." ;;
+        DEFAULT_SES_REGION)
+            shown=$(nm_safe_echo "$region")
+            NM_UPSTREAM_OPTS_ERROR="default_ses_region '$shown' is not valid. It must be an AWS region name in lower case, for example us-east-1, eu-west-2 or us-gov-west-1, and must not be empty." ;;
+        ACCOUNT_REQUIRED_ACR)
+            shown=$(nm_safe_echo "$acr")
+            NM_UPSTREAM_OPTS_ERROR="account_required_acr '$shown' is not valid. It must be one or more values separated by single spaces (no tabs, no double spaces, no leading or trailing space) and at most 512 characters. Leave it empty if you do not need to require a sign-in method." ;;
+        *)
+            NM_UPSTREAM_OPTS_WARNING="the startup check of the Nightmail options gave an unexpected answer; continuing without it"
+            return 0 ;;
+    esac
     return 1
 }
 

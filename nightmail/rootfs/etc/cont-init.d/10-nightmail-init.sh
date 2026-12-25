@@ -55,6 +55,8 @@ check_options_values() {
     nm_resolve_public_url || die "$NM_PUBLIC_URL_ERROR"
     nm_check_allowed_subjects || die "$NM_SUBJECTS_ERROR"
     nm_resolve_id_token_alg || die "$NM_ID_TOKEN_ALG_ERROR"
+    nm_check_upstream_options || die "$NM_UPSTREAM_OPTS_ERROR"
+    if [[ -n $NM_UPSTREAM_OPTS_WARNING ]]; then nm_warn "$NM_UPSTREAM_OPTS_WARNING"; fi
 }
 
 check_public_url() {
