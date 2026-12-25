@@ -1021,11 +1021,12 @@ I="$PFX-i"
 J="$PFX-j"
 write_options "$WORK/i" "$(default_options http://127.0.0.1:8787)"
 write_options "$WORK/j" "$(default_options http://127.0.0.1:8787)"
+HC_T0=$(now)
 run_container $I "$WORK/i"
 run_container $J "$WORK/j" --health-interval=3s --health-timeout=5s --health-retries=2
 check "fresh container starts in health state 'starting' (Docker applies the image's HEALTHCHECK)" test "$(health_state $I)" = starting
-if HI=$(wait_health $I healthy 120); then pass "fresh container, no overrides: healthy ${HI}s after docker run (limit 120 s)"; else fail "fresh container, no overrides: not healthy within 120 s (state: $(health_state $I))"; fi
-if HJ=$(wait_health $J healthy 120); then pass "container J (test timings 3 s / 5 s / 2 retries) is healthy ${HJ}s after docker run"; else fail "container J is not healthy within 120 s (state: $(health_state $J))"; fi
+if wait_health $I healthy 120 >/dev/null; then pass "fresh container, no overrides: healthy $(since "$HC_T0")s after docker run (limit 120 s)"; else fail "fresh container, no overrides: not healthy within 120 s (state: $(health_state $I))"; fi
+if wait_health $J healthy 120 >/dev/null; then pass "container J (test timings 3 s / 5 s / 2 retries) is healthy $(since "$HC_T0")s after docker run"; else fail "container J is not healthy within 120 s (state: $(health_state $J))"; fi
 # (c) the database stops answering: unhealthy, then healthy again, and the app is never restarted
 J_STARTED=$(docker inspect -f '{{.State.StartedAt}}' $J)
 J_RESTARTS=$(docker inspect -f '{{.RestartCount}}' $J)
