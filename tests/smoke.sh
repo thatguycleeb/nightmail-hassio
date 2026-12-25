@@ -27,8 +27,8 @@ else
 fi
 WORK=$(cd "$WORK" && pwd)
 PFX=${NM_SMOKE_PREFIX:-nm-phase3} # container name prefix (parallel runs need different ones)
-NAMES=("$PFX-a" "$PFX-b" "$PFX-c" "$PFX-e" "$PFX-f" "$PFX-g" "$PFX-h" "$PFX-probe")
-DIRS=(a b c e f g h)
+NAMES=("$PFX-a" "$PFX-b" "$PFX-c" "$PFX-e" "$PFX-f" "$PFX-g" "$PFX-h" "$PFX-i" "$PFX-j" "$PFX-probe")
+DIRS=(a b c e f g h i j)
 APORT=${NM_SMOKE_PORT_A:-18787}
 BPORT=${NM_SMOKE_PORT_B:-18788}
 PASSES=0
@@ -142,6 +142,20 @@ ready_inside() {
     local i
     for ((i = 0; i < $2 * 2; i++)); do
         [[ $(dx "$1" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health/ready 2>/dev/null) == 200 ]] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# health_state <container>: Docker's own health status (starting, healthy or unhealthy), or "none" without a HEALTHCHECK.
+health_state() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null; }
+
+# wait_health <container> <status> <limit-seconds>: polls every 0.5 s (no fixed sleeps); prints the seconds it took, or returns 1.
+wait_health() {
+    local start
+    start=$(now)
+    while (( $(awk -v s="$start" -v n="$(now)" -v l="$3" 'BEGIN { print (n - s > l) }') == 0 )); do
+        if [[ $(health_state "$1") == "$2" ]]; then since "$start"; return 0; fi
         sleep 0.5
     done
     return 1
@@ -776,6 +790,10 @@ sed 's/"list(ES256|RS256)"/"list(ES256|PS256)"/' "$CFG" >"$CFGT/other-choices.ya
 sed 's/^  account_id_token_alg: "ES256"/  account_id_token_alg: "HS256"/' "$CFG" >"$CFGT/bad-default.yaml"
 sed 's|^image: .*|image: "ghcr.io/thatguycleeb/app-nightmail:0.1.0"|' "$CFG" >"$CFGT/bad-image.yaml"
 sed 's|^image: .*|image: "ghcr.io/someone-else/app-nightmail"|' "$CFG" >"$CFGT/other-owner.yaml"
+# Keys the Home Assistant app linter rejects: `watchdog` (obsolete; a Dockerfile HEALTHCHECK replaces it) and `boot: auto` (the default).
+sed 's|^backup: cold|backup: cold\nwatchdog: "http://[HOST]:[PORT:8787]/health/ready"|' "$CFG" >"$CFGT/with-watchdog.yaml"
+sed 's|^init: false|init: false\nboot: auto|' "$CFG" >"$CFGT/boot-auto.yaml"
+sed 's|^init: false|init: false\nboot: manual|' "$CFG" >"$CFGT/boot-manual.yaml"
 cfg_rejects() { # <label> <config copy> <message fixed string>
     local out rc
     out=$(python3 -I "$HERE/check-config.py" "$2" 2>&1); rc=$?
@@ -787,7 +805,11 @@ cfg_rejects "a config with other choices (list(ES256|PS256))" "$CFGT/other-choic
 cfg_rejects "a default that is not one of the choices (HS256)" "$CFGT/bad-default.yaml" "account_id_token_alg: default 'HS256' does not satisfy 'list(ES256|RS256)'"
 cfg_rejects "an image name with a tag (ghcr.io/<owner>/<name>:0.1.0)" "$CFGT/bad-image.yaml" "is not ghcr.io/<owner>/<name>"
 cfg_rejects "an image whose owner differs from the owner in url" "$CFGT/other-owner.yaml" "image: owner 'someone-else' differs from the owner in url ('thatguycleeb')"
-rm -f "$CFGT/no-schema.yaml" "$CFGT/no-option.yaml" "$CFGT/other-choices.yaml" "$CFGT/bad-default.yaml" "$CFGT/bad-image.yaml" "$CFGT/other-owner.yaml"
+cfg_rejects "a config with the obsolete watchdog key" "$CFGT/with-watchdog.yaml" "use a HEALTHCHECK in the Dockerfile"
+cfg_rejects "a config with boot: auto (the default value)" "$CFGT/boot-auto.yaml" "'auto' is the default value, remove the line"
+check "check-config.py still accepts boot: manual (a value that is not the default)" python3 -I "$HERE/check-config.py" "$CFGT/boot-manual.yaml"
+check "shipped config.yaml has no watchdog key and no boot: auto" test -z "$(grep -E '^(watchdog:|boot: *\"?auto)' "$CFG")"
+rm -f "$CFGT/no-schema.yaml" "$CFGT/no-option.yaml" "$CFGT/other-choices.yaml" "$CFGT/bad-default.yaml" "$CFGT/bad-image.yaml" "$CFGT/other-owner.yaml" "$CFGT/with-watchdog.yaml" "$CFGT/boot-auto.yaml" "$CFGT/boot-manual.yaml"
 rmdir "$CFGT" 2>/dev/null
 
 # (b) the resolver, case by case (scratch container, no start): one options document per line, "<rc> <value>" per case.
@@ -980,6 +1002,44 @@ OLOGS=$(docker logs $C 2>&1)
 check "(o) no CONFIG_INVALID line, a single migration run (no crash loop), no startup-check warning" test -z "$(grep -E 'CONFIG_INVALID|could not run the startup check' <<<"$OLOGS")" -a "$(grep -c 'api: running database migrations' <<<"$OLOGS")" = 1
 docker rm -f $C >/dev/null
 in_data c 'rm -rf /d/* /d/.[!.]*'
+
+# ---------------------------------------------------------------------------
+section "9d. Docker HEALTHCHECK (replaces the obsolete config.yaml watchdog): declared in the image, turns healthy, turns unhealthy when the database is stuck, restarts nothing"
+# The Supervisor reads the container's Docker health state. /health/ready runs SELECT 1 over a pooled connection, so stopping only the
+# postmaster would NOT make it fail (the pool's backends keep running): the stuck database here is every Postgres process stopped.
+# (a) what the image declares, exactly (durations as Docker reports them: nanoseconds)
+hc() { docker image inspect -f "{{json .Config.Healthcheck.$1}}" "$IMAGE" 2>/dev/null; }
+check "image healthcheck command: curl -fsS /health/ready on 127.0.0.1:8787, failing on anything but 2xx" test "$(hc Test)" = '["CMD-SHELL","curl -fsS -o /dev/null http://127.0.0.1:8787/health/ready || exit 1"]'
+check "image healthcheck interval is 30 s (30000000000 ns)" test "$(hc Interval)" = 30000000000
+check "image healthcheck timeout is 10 s (10000000000 ns)" test "$(hc Timeout)" = 10000000000
+check "image healthcheck start period is 300 s (300000000000 ns)" test "$(hc StartPeriod)" = 300000000000
+check "image healthcheck start interval is 5 s (5000000000 ns)" test "$(hc StartInterval)" = 5000000000
+check "image healthcheck retries is 3" test "$(hc Retries)" = 3
+check "container A (cold start of section 1) is healthy" test "$(health_state $A)" = healthy
+# (b) a fresh container without any override turns healthy; J is the same image with faster test-only timings
+I="$PFX-i"
+J="$PFX-j"
+write_options "$WORK/i" "$(default_options http://127.0.0.1:8787)"
+write_options "$WORK/j" "$(default_options http://127.0.0.1:8787)"
+run_container $I "$WORK/i"
+run_container $J "$WORK/j" --health-interval=3s --health-timeout=5s --health-retries=2
+check "fresh container starts in health state 'starting' (Docker applies the image's HEALTHCHECK)" test "$(health_state $I)" = starting
+if HI=$(wait_health $I healthy 120); then pass "fresh container, no overrides: healthy ${HI}s after docker run (limit 120 s)"; else fail "fresh container, no overrides: not healthy within 120 s (state: $(health_state $I))"; fi
+if HJ=$(wait_health $J healthy 120); then pass "container J (test timings 3 s / 5 s / 2 retries) is healthy ${HJ}s after docker run"; else fail "container J is not healthy within 120 s (state: $(health_state $J))"; fi
+# (c) the database stops answering: unhealthy, then healthy again, and the app is never restarted
+J_STARTED=$(docker inspect -f '{{.State.StartedAt}}' $J)
+J_RESTARTS=$(docker inspect -f '{{.RestartCount}}' $J)
+J_API=$(api_pid $J)
+J_MIGR=$(docker logs $J 2>&1 | grep -c 'api: running database migrations')
+PGPIDS=$(dx $J sh -c "ps -o pid,user | awk '\$2 == \"postgres\" {print \$1}'" | tr '\n' ' ')
+check "found the Postgres processes of J (postmaster and its children) to stop" test -n "$PGPIDS" -a -n "$J_API"
+dx $J sh -c "kill -STOP $PGPIDS"
+if HU=$(wait_health $J unhealthy 60); then pass "Postgres stopped: J becomes unhealthy after ${HU}s (limit 60 s)"; else fail "Postgres stopped: J is not unhealthy within 60 s (state: $(health_state $J))"; fi
+check "J is still a running container while unhealthy (Docker only reports, it does not restart)" test "$(docker inspect -f '{{.State.Running}}' $J)" = true
+dx $J sh -c "kill -CONT $PGPIDS"
+if HH=$(wait_health $J healthy 60); then pass "Postgres resumed: J is healthy again after ${HH}s (limit 60 s)"; else fail "Postgres resumed: J is not healthy within 60 s (state: $(health_state $J))"; fi
+check "the unhealthy phase restarted nothing: same container StartedAt, RestartCount, API pid, one migration run" test "$(docker inspect -f '{{.State.StartedAt}}' $J)" = "$J_STARTED" -a "$(docker inspect -f '{{.RestartCount}}' $J)" = "$J_RESTARTS" -a "$(api_pid $J)" = "$J_API" -a "$(docker logs $J 2>&1 | grep -c 'api: running database migrations')" = "$J_MIGR"
+docker rm -f $I $J >/dev/null
 
 # ---------------------------------------------------------------------------
 section "17. sign-in client key, registration block, nightmail-keygen (container A: client id empty, public_url http://127.0.0.1:$APORT)"

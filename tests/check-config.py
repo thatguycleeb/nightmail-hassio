@@ -7,7 +7,9 @@ options and schema must list the same keys, and every default option value must
 satisfy its own schema type; a list(a|b) option's default must be one of its choices. Options that
 other code depends on are pinned (PINNED below), so dropping one from `schema` or changing its choices
 is an error. The `image` key (container registry, HA publishing docs) must be a generic image name
-`ghcr.io/<owner>/<name>`: no tag, no {arch}, and <owner> must be the owner in `url`. Run with
+`ghcr.io/<owner>/<name>`: no tag, no {arch}, and <owner> must be the owner in `url`. Two keys the Home
+Assistant app linter (frenck/action-app-linter) rejects must stay out: `watchdog` (obsolete, the Dockerfile
+HEALTHCHECK replaces it) and `boot` with its default value `auto` (`boot: manual` is allowed). Run with
 `python3 -I tests/check-config.py [config.yaml]`.
 """
 import re
@@ -90,6 +92,11 @@ for key, (want_type, want_default) in PINNED.items():
         errors.append(f"{key}: missing from options (expected default {want_default!r})")
     elif options[key] != want_default:
         errors.append(f"{key}: default is {options[key]!r}, expected {want_default!r}")
+# The app linter's findings on these two keys (v2.21.3): `deprecated-watchdog` and "'boot' should be removed, it uses a default value".
+if "watchdog" in config:
+    errors.append("watchdog: the key is obsolete, remove it and use a HEALTHCHECK in the Dockerfile (the linter rule deprecated-watchdog fails on it)")
+if config.get("boot") == "auto":
+    errors.append("boot: 'auto' is the default value, remove the line (the linter fails on it); only `boot: manual` is meaningful")
 image = config.get("image")
 if not isinstance(image, str) or not image:
     errors.append("image: missing (expected a generic image name such as ghcr.io/<owner>/<name>)")
