@@ -4,6 +4,8 @@ version: "0.1.0"
 slug: nightmail
 description: Self-hosted Amazon SES email platform with built-in PostgreSQL and S3 storage
 url: "https://github.com/thatguycleeb/nightmail-hassio"
+# Generic (multi-arch) image name, no tag and no {arch}: the Supervisor adds the tag from `version`.
+image: "ghcr.io/thatguycleeb/app-nightmail"
 arch:
   - amd64
   - aarch64

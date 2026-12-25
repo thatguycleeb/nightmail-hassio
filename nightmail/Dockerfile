@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
 # Pinned upstream commit (anomalyco/nightmail, `production` branch). Bump deliberately.
@@ -65,6 +65,8 @@ COPY --from=dashboard       --chmod=u=rwX,go=rX /src/app/dist       /opt/nightma
 COPY --from=src             --chmod=u=rwX,go=rX /api/migrations     /opt/nightmail/migrations
 COPY --from=build           --chmod=u=rwX,go=rX /src/api/generated  /opt/nightmail/generated
 COPY --from=src             --chmod=u=rwX,go=rX /api/package.json   /opt/nightmail/package.json
+# Upstream's MIT license text, which its terms require to accompany the code (documented in NOTICE.md).
+COPY --from=src             --chmod=u=rwX,go=rX /LICENSE            /opt/nightmail/LICENSE
 COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightmail/node_modules
 
 WORKDIR /opt/nightmail

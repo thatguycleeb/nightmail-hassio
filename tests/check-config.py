@@ -6,7 +6,9 @@ not needed): every schema type must match the Supervisor's RE_SCHEMA_ELEMENT,
 options and schema must list the same keys, and every default option value must
 satisfy its own schema type; a list(a|b) option's default must be one of its choices. Options that
 other code depends on are pinned (PINNED below), so dropping one from `schema` or changing its choices
-is an error. Run with `python3 -I tests/check-config.py [config.yaml]`.
+is an error. The `image` key (container registry, HA publishing docs) must be a generic image name
+`ghcr.io/<owner>/<name>`: no tag, no {arch}, and <owner> must be the owner in `url`. Run with
+`python3 -I tests/check-config.py [config.yaml]`.
 """
 import re
 import sys
@@ -37,6 +39,10 @@ RE_SCHEMA_ELEMENT = re.compile(
 PINNED = {
     "account_id_token_alg": ("list(ES256|RS256)", "ES256"),
 }
+
+# ghcr.io/<owner>/<name>: lowercase, no tag (":"), no digest ("@"), no {arch} placeholder.
+RE_IMAGE = re.compile(r"^ghcr\.io/(?P<owner>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)/(?P<name>[a-z0-9]+(?:[._-][a-z0-9]+)*)$")
+RE_URL_OWNER = re.compile(r"^https://github\.com/(?P<owner>[A-Za-z0-9-]+)/[^/\s]+(?:/.*)?$")
 
 errors = []
 
@@ -84,10 +90,23 @@ for key, (want_type, want_default) in PINNED.items():
         errors.append(f"{key}: missing from options (expected default {want_default!r})")
     elif options[key] != want_default:
         errors.append(f"{key}: default is {options[key]!r}, expected {want_default!r}")
+image = config.get("image")
+if not isinstance(image, str) or not image:
+    errors.append("image: missing (expected a generic image name such as ghcr.io/<owner>/<name>)")
+else:
+    m = RE_IMAGE.match(image)
+    if not m:
+        errors.append(f"image: {image!r} is not ghcr.io/<owner>/<name> (lowercase, no tag, no digest, no {{arch}})")
+    else:
+        um = RE_URL_OWNER.match(str(config.get("url", "")))
+        if not um:
+            errors.append(f"url: {config.get('url')!r} is not a https://github.com/<owner>/<repo> address")
+        elif um.group("owner").lower() != m.group("owner"):
+            errors.append(f"image: owner {m.group('owner')!r} differs from the owner in url ({um.group('owner')!r})")
 for key, typ in schema.items():
     if key in options:
         check_type(key, typ, options[key])
     elif not (isinstance(typ, str) and typ.endswith("?")):
         errors.append(f"{key}: required but has no default")
-print("\n".join(errors) if errors else f"config OK: {len(schema)} options validated")
+print("\n".join(errors) if errors else f"config OK: {len(schema)} options validated, image {image}")
 sys.exit(1 if errors else 0)
