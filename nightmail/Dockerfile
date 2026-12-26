@@ -36,16 +36,28 @@ RUN bun install --frozen-lockfile
 COPY --from=src /app/ ./
 COPY --from=src /api/openapi.json /src/api/openapi.json
 COPY --from=src /docs/ /src/docs/
-RUN bun run build
+# Modes are normalised here, in the stage that makes the files, never with a symbolic --chmod on the final COPY (see the
+# final stage). busybox chmod supports the conditional X.
+RUN bun run build && chmod -R u=rwX,go=rX /src/app/dist
 
 FROM api-source AS build
 COPY --from=src /api/tsconfig*.json /api/worker-configuration.d.ts ./
-RUN bun run build
+RUN bun run build && chmod -R u=rwX,go=rX /src/api/dist /src/api/generated
 
 FROM bun AS production-deps
 WORKDIR /app
 COPY --from=src /api/package.json /api/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN bun install --frozen-lockfile --production && chmod -R u=rwX,go=rX /app/node_modules
+
+# Files that go into the image unchanged: upstream's migrations, package.json and LICENSE, and this repository's NOTICE.md
+# and licenses/. The `src` stage is `scratch` (no shell), so their modes are normalised here.
+FROM bun AS image-files
+WORKDIR /files
+COPY --from=src /api/migrations ./migrations
+COPY --from=src /api/package.json /LICENSE ./
+COPY NOTICE.md ./
+COPY licenses ./licenses
+RUN chmod -R u=rwX,go=rX /files
 
 # ---------------------------------------------------------------------------
 # Final image: Home Assistant base (s6-overlay /init stays the entrypoint).
@@ -65,17 +77,22 @@ RUN apk add --no-cache nodejs postgresql17 postgresql17-contrib garage jq \
 # Layout is import.meta.url-relative, so it must be exactly this. Readable by
 # `nightmail`, not writable (root-owned). No USER is set: s6 needs root, and
 # the runtime scripts drop privileges per service.
-COPY --from=build           --chmod=u=rwX,go=rX /src/api/dist       /opt/nightmail/dist
-COPY --from=dashboard       --chmod=u=rwX,go=rX /src/app/dist       /opt/nightmail/public
-COPY --from=src             --chmod=u=rwX,go=rX /api/migrations     /opt/nightmail/migrations
-COPY --from=build           --chmod=u=rwX,go=rX /src/api/generated  /opt/nightmail/generated
-COPY --from=src             --chmod=u=rwX,go=rX /api/package.json   /opt/nightmail/package.json
+# Modes: the stages above hand over directories 0755 and files 0644 (0755 where already executable), owned by root, and
+# COPY keeps them, so no COPY below has a --chmod. A symbolic --chmod with `X` is wrong here: BuildKit 0.20 (Docker
+# 28.0.4, the engine on GitHub's ubuntu-24.04 runner) does not apply the `X` below the copied directory, which left every
+# nested directory without the execute bit and the unprivileged `nightmail` user unable to read node_modules. An octal
+# --chmod would also be applied to the directories a COPY creates, so it is not used either.
+COPY --from=build           /src/api/dist       /opt/nightmail/dist
+COPY --from=dashboard       /src/app/dist       /opt/nightmail/public
+COPY --from=image-files     /files/migrations   /opt/nightmail/migrations
+COPY --from=build           /src/api/generated  /opt/nightmail/generated
+COPY --from=image-files     /files/package.json /opt/nightmail/package.json
 # Upstream's MIT license text, which its terms require to accompany the code (documented in NOTICE.md).
-COPY --from=src             --chmod=u=rwX,go=rX /LICENSE            /opt/nightmail/LICENSE
+COPY --from=image-files     /files/LICENSE      /opt/nightmail/LICENSE
 # NOTICE.md lists the third-party software in the image; the AGPL-3.0 text is Garage's license (see NOTICE.md).
-COPY                        --chmod=u=rwX,go=rX NOTICE.md                /opt/nightmail/NOTICE.md
-COPY                        --chmod=u=rwX,go=rX licenses/AGPL-3.0.txt    /opt/nightmail/licenses/AGPL-3.0.txt
-COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightmail/node_modules
+COPY --from=image-files     /files/NOTICE.md    /opt/nightmail/NOTICE.md
+COPY --from=image-files     /files/licenses     /opt/nightmail/licenses
+COPY --from=production-deps /app/node_modules   /opt/nightmail/node_modules
 
 WORKDIR /opt/nightmail
 ENV NODE_ENV=production
