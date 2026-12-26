@@ -318,15 +318,22 @@ trace_check() {
         rm -f /dev/shm/pat /dev/shm/seg /dev/shm/hits' _ "$2"
 }
 
-# trace_count <container> <from-line> <sentinel> <ERE>: how many traced records since from-line match the
-# pattern. Records are matched as one line with the fields joined by single spaces ("psql -h /run/... -v
-# ON_ERROR_STOP=1 ..."), so a pattern can pin a binary AND its characteristic arguments. Sentinel records
-# (the suite's own control processes) are excluded, so a call counted here was made by the product.
+# trace_count <container> <from-line> <sentinel> <ERE> [<exclude ERE>]: how many traced records since
+# from-line match the pattern. Records are matched as one line with the fields joined by single spaces
+# ("psql -h /run/... -v ON_ERROR_STOP=1 ..."), so a pattern can pin a binary AND its characteristic arguments.
+# Sentinel records (the suite's own control processes) are excluded, so a call counted here was made by the
+# product. The optional fifth argument drops matching records first: the image's own HEALTHCHECK runs `curl`
+# inside the container with the container's PATH, so the shims trace the probe as well (every 30 s once the
+# app is healthy); a probe that lands in a time window is not a call made by a service. See HEALTH_PROBE.
 trace_count() {
-    dx -e SENT="$3" -e PAT="$4" "$1" bash -c '
-        tail -n +"$(($1 + 1))" /dev/shm/argv-trace.log | grep -vF -e "$SENT" | tr "\037" " " | grep -Ec -e "$PAT"
+    dx -e SENT="$3" -e PAT="$4" -e EXC="${5:-}" "$1" bash -c '
+        tail -n +"$(($1 + 1))" /dev/shm/argv-trace.log | grep -vF -e "$SENT" | tr "\037" " " |
+            { if [ -n "$EXC" ]; then grep -vE -e "$EXC"; else cat; fi; } | grep -Ec -e "$PAT"
         exit 0' _ "$2"
 }
+
+# The HEALTHCHECK of nightmail/Dockerfile as the trace records it (fields joined by spaces).
+HEALTH_PROBE='^curl -fsS -o /dev/null http://127\.0\.0\.1:8787/health/ready$'
 
 # The short-lived positive control: a sentinel carried in argv of a few-millisecond process through the
 # same shim path the services use (including the uid switch). A tracer that misses short processes, or
@@ -1417,7 +1424,8 @@ tcheck "api restart" "$FROM" "$SENT2" "psql with ON_ERROR_STOP (role and databas
 tcheck "api restart" "$FROM" "$SENT2" "garage CLI calls" '^garage -c /data/garage/garage\.toml (status|layout|bucket|key)( |$)'
 tcheck "api restart" "$FROM" "$SENT2" "node migrate.js" '^node /opt/nightmail/dist/migrate\.js$'
 tcheck "api restart" "$FROM" "$SENT2" "node server.js" '^node /opt/nightmail/dist/server\.js$'
-check "api restart made no curl call (the key exists, so no import)" test "$(trace_count $F "$FROM" "$SENT2" '^curl ')" = 0
+check "positive control: the HEALTH_PROBE pattern matches the image's own health probe in the trace (the exclusion on the next line is not vacuous)" test "$(trace_count $F 0 "$SENT2" "$HEALTH_PROBE")" -ge 1
+check "api restart made no curl call other than the image's own health probe (the key exists, so no import)" test "$(trace_count $F "$FROM" "$SENT2" '^curl ' "$HEALTH_PROBE")" = 0
 check "api restart did not run initdb" test "$(trace_count $F "$FROM" "$SENT2" '^initdb ')" = 0
 check "positive control seen during the api restart window (control=$(sed -n 's/^control //p' <<<"$TRACE"))" test "$(sed -n 's/^control //p' <<<"$TRACE")" = "$CONTROL_RECORDS"
 check "api restart: no secret value in any traced argv (leaks: $(sed -n 's/^leaks //p' <<<"$TRACE" | tr '\n' ' '))" test -z "$(grep -E '^(leaks|error) ' <<<"$TRACE")"
