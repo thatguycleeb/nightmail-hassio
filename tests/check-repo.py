@@ -47,9 +47,10 @@ because it needs the full git history (CI checks out one commit) and a developer
               `static` and runs `BUILD=1 tests/smoke.sh`
   dependabot  every update entry has a cooldown of at least 14 days
   dockerfile  in the final stage `ARG BUILD_VERSION` comes before the `apk add` RUN (a new app version must not reuse
-              a cached package layer); the licenses label is the SPDX expression of EXPECTED_LICENSES; NOTICE.md and
-              the AGPL-3.0 text (sha256 below) are COPYed into the image and exist; NOTICE.md names the Garage source
-              locations
+              a cached package layer); no COPY or ADD has a symbolic --chmod with the conditional `X` (BuildKit 0.20,
+              the engine on GitHub's runner, mis-applies it; octal is accepted); the licenses label is the SPDX
+              expression of EXPECTED_LICENSES; NOTICE.md and the AGPL-3.0 text (sha256 below) are COPYed into the image
+              (directly or through an earlier stage) and exist; NOTICE.md names the Garage source locations
   files       repository.yaml (with name and url), LICENSE and the root README.md exist; no Renovate config next
               to Dependabot; dependabot.yml covers github-actions and the Dockerfile directory; relative markdown
               links in README.md and PUBLISHING.md point at existing files
@@ -777,8 +778,45 @@ else:
         ids = {x for x in re.split(r"\s+(?:AND|OR)\s+", m.group(1).strip()) if x}
         if ids != EXPECTED_LICENSES:
             fail("dockerfile", f"licenses label names {sorted(ids)}, expected exactly {sorted(EXPECTED_LICENSES)} (the software NOTICE.md lists)")
+    # Stage-aware view of the COPY instructions: (stage name or None) -> [(--from value or None, sources, destination)].
+    stage_copies = {}
+    stage_now = None
+    final_stage = None
+    for x in logical:
+        words = x.split()
+        if words[0].upper() == "FROM":
+            stage_now = next((words[i + 1] for i, w in enumerate(words[:-1]) if w.upper() == "AS"), f"#{len(stage_copies)}")
+            final_stage = stage_now
+            stage_copies[stage_now] = []
+        elif words[0].upper() == "COPY" and stage_now is not None:
+            flags = [w for w in words[1:] if w.startswith("--")]
+            args = [w for w in words[1:] if not w.startswith("--")]
+            frm = next((f.split("=", 1)[1] for f in flags if f.startswith("--from=")), None)
+            if len(args) >= 2:
+                stage_copies[stage_now].append((frm, args[:-1], args[-1]))
+    # A symbolic --chmod with the conditional `X` is applied wrongly by older engines (see the message), so none may be used.
+    for x in logical:
+        if x.split()[0].upper() in ("COPY", "ADD"):
+            for mode in re.findall(r"--chmod=(\S+)", x):
+                if "X" in mode and not re.fullmatch(r"[0-7]{3,4}", mode):
+                    fail("dockerfile", f"`--chmod={mode}` uses the symbolic `X`, which BuildKit 0.20 (Docker 28.0.4, the engine on GitHub's ubuntu-24.04 runner) does not apply below the copied directory (nested directories lose the execute bit and the unprivileged user cannot read them): normalise modes in the stage that produces the files (`RUN chmod -R u=rwX,go=rX <dir>`) and copy without --chmod, or use an octal mode for a single file")
+
+    def local_sources(stage):  # sources the stage copies from the build context (no --from)
+        return [s for frm, srcs, _ in stage_copies.get(stage, []) if frm is None for s in srcs]
+
+    def lands_at(src, dst):  # does the final stage put the build-context file `src` at `dst`?
+        for frm, srcs, dest in stage_copies.get(final_stage, []):
+            if not (dst == dest or dst.startswith(dest.rstrip("/") + "/")):
+                continue
+            if frm is None:
+                if src in srcs:
+                    return True
+            elif any(src == s or src.startswith(s.rstrip("/") + "/") for s in local_sources(frm)):
+                return True  # copied into the stage `frm` from the build context, and from there to dst
+        return False
+
     for src, dst in (("NOTICE.md", "/opt/nightmail/NOTICE.md"), ("licenses/AGPL-3.0.txt", "/opt/nightmail/licenses/AGPL-3.0.txt")):
-        if not any(x.startswith("COPY ") and not "--from" in x and x.split()[-2] == src and x.split()[-1] == dst for x in logical):
+        if not lands_at(src, dst):
             fail("dockerfile", f"the Dockerfile must COPY {src} to {dst}")
         if not (ROOT / "nightmail" / src).is_file():
             fail("dockerfile", f"nightmail/{src} is missing")
@@ -799,7 +837,7 @@ else:
             if needle in nt:
                 fail("dockerfile", f"nightmail/NOTICE.md still says {needle!r} (each release reinstalls the packages)")
 if not any(f.startswith("dockerfile:") for f in failures):
-    ok("dockerfile", "ARG BUILD_VERSION before apk add; SPDX licenses label; NOTICE.md and the AGPL text copied into the image and verified")
+    ok("dockerfile", "ARG BUILD_VERSION before apk add; no symbolic --chmod with X; SPDX licenses label; NOTICE.md and the AGPL text copied into the image and verified")
 
 # ---------------------------------------------------------------------------- links
 n_links = 0

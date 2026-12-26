@@ -789,6 +789,36 @@ licence_files_ok() { # <image>: NOTICE.md and licenses/AGPL-3.0.txt exist, are n
 }
 check "image carries NOTICE.md and Garage's AGPL-3.0 license text (/opt/nightmail/NOTICE.md, /opt/nightmail/licenses/AGPL-3.0.txt: non-empty, both say AGPL)" licence_files_ok "$IMAGE"
 check "image label org.opencontainers.image.licenses is the SPDX expression NOTICE.md documents (MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0)" test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$IMAGE")" = "MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0"
+# File modes under /opt/nightmail. The API and worker run as the unprivileged `nightmail` user (s6-setuidgid), so every directory
+# there must be searchable and every file readable by "other", and only root may write. BuildKit 0.20 (Docker 28.0.4, the engine
+# on GitHub's ubuntu-24.04 runner) mis-applied a symbolic `--chmod=u=rwX,go=rX` on COPY and built an image whose nested
+# directories had no execute bit (the API then failed with "permission denied" on node_modules/pg/package.json), while
+# Docker 29 built the same Dockerfile correctly: so this inspects the BUILT image, whichever engine built it.
+# POSIX sh only inside the functions (they are also run by hand, with `sh -s`, in a Docker-in-Docker engine of another version).
+opt_modes_ok() { # <image>: modes and owner of everything under /opt/nightmail (busybox find in the image)
+    docker run --rm --network none --entrypoint sh "$1" -c '
+        cd /opt/nightmail || exit 1
+        nd=$(find . -type d ! -perm -005 | wc -l)
+        nf=$(find . -type f ! -perm -004 | wc -l)
+        nw=$(find . ! -type l -perm /022 | wc -l)
+        no=$(find . \( ! -user root -o ! -group root \) | wc -l)
+        total=$(find . | wc -l)
+        pg=$(stat -c %a node_modules/pg)
+        echo "image modes: $total entries; directories without o+rx: $nd; files without o+r: $nf; group/other-writable: $nw; not owned by root:root: $no; node_modules/pg is $pg"
+        [ "$total" -gt 1000 ] && [ "$nd$nf$nw$no" = 0000 ] && [ "$pg" = 755 ]'
+}
+opt_as_app_user_ok() { # <image>: as `nightmail` every file is readable and the API's and migrate script's imports load
+    docker run --rm --network none --entrypoint s6-setuidgid "$1" nightmail sh -c '
+        cd /opt/nightmail || exit 1
+        err=$(tar -cf /dev/null . 2>&1) || { echo "unreadable files (first lines): $(echo "$err" | head -n 3)"; exit 1; }
+        err=$(node --input-type=module -e "
+            for (const m of [\"pg\", \"drizzle-orm/node-postgres\", \"/opt/nightmail/dist/config.js\", \"/opt/nightmail/dist/webhooks/crypto.js\", \"/opt/nightmail/dist/ses/region-state.js\"]) await import(m);
+            const { readdirSync } = await import(\"node:fs\");
+            if (!readdirSync(\"/opt/nightmail/migrations\").length) throw new Error(\"no migrations\");
+        " 2>&1) || { echo "import failed (first lines): $(echo "$err" | head -n 3)"; exit 1; }'
+}
+check "image: everything under /opt/nightmail is root-owned, directories are o+rx, files o+r, nothing is group/other-writable (the engine that built the image applied the COPY modes correctly)" opt_modes_ok "$IMAGE"
+check "image: as the unprivileged user 'nightmail' every file under /opt/nightmail can be read and pg, drizzle-orm and the migrate script's modules load" opt_as_app_user_ok "$IMAGE"
 check "repository root has an MIT LICENSE and a repository.yaml with name + https url and no email address" repo_meta_ok "$ROOT"
 grep -v '^  account_id_token_alg: "list(' "$CFG" >"$CFGT/no-schema.yaml"
 grep -v '^  account_id_token_alg: "ES256"' "$CFG" >"$CFGT/no-option.yaml"

@@ -159,9 +159,23 @@ MUTATIONS = [
     ("licenses label says MIT only", "nightmail/Dockerfile",
      'licenses="MIT AND AGPL-3.0-only AND PostgreSQL AND Apache-2.0"', 'licenses="MIT"', "licenses label names"),
     ("NOTICE.md not copied into the image", "nightmail/Dockerfile",
-     "NOTICE.md                /opt/nightmail/NOTICE.md\n", "NOTICE.md.bak            /opt/nightmail/NOTICE.md\n", "must COPY NOTICE.md to /opt/nightmail/NOTICE.md"),
+     "/files/NOTICE.md    /opt/nightmail/NOTICE.md\n", "/files/NOTICE.md    /opt/nightmail/NOTICE.txt\n", "must COPY NOTICE.md to /opt/nightmail/NOTICE.md"),
+    ("NOTICE.md no longer copied into the stage the image takes it from", "nightmail/Dockerfile",
+     "COPY NOTICE.md ./\n", "COPY NOTICE.md.bak ./\n", "must COPY NOTICE.md to /opt/nightmail/NOTICE.md"),
     ("AGPL text not copied into the image", "nightmail/Dockerfile",
-     "licenses/AGPL-3.0.txt    /opt/nightmail/licenses/AGPL-3.0.txt\n", "licenses/AGPL-3.0.txt    /opt/nightmail/AGPL.txt\n", "must COPY licenses/AGPL-3.0.txt"),
+     "/files/licenses     /opt/nightmail/licenses\n", "/files/licenses     /opt/nightmail/AGPL\n", "must COPY licenses/AGPL-3.0.txt"),
+    ("licenses directory no longer copied into the stage the image takes it from", "nightmail/Dockerfile",
+     "COPY licenses ./licenses\n", "COPY licences ./licenses\n", "must COPY licenses/AGPL-3.0.txt"),
+    # --- the engine bug the first CI run found: a symbolic --chmod with X is mis-applied by BuildKit 0.20 (Docker 28.0.4)
+    ("symbolic --chmod with X on a COPY (the old form)", "nightmail/Dockerfile",
+     "COPY --from=production-deps /app/node_modules   /opt/nightmail/node_modules\n",
+     "COPY --from=production-deps --chmod=u=rwX,go=rX /app/node_modules   /opt/nightmail/node_modules\n", "uses the symbolic `X`"),
+    ("symbolic --chmod with X on a COPY, other spelling", "nightmail/Dockerfile",
+     "COPY --from=image-files     /files/LICENSE      /opt/nightmail/LICENSE\n",
+     "COPY --from=image-files     --chmod=a+rX /files/LICENSE      /opt/nightmail/LICENSE\n", "uses the symbolic `X`"),
+    ("symbolic --chmod with X on an ADD", "nightmail/Dockerfile",
+     "ADD https://github.com/anomalyco/nightmail.git#${NIGHTMAIL_REF} /\n",
+     "ADD --chmod=go=rX https://github.com/anomalyco/nightmail.git#${NIGHTMAIL_REF} /\n", "uses the symbolic `X`"),
     ("AGPL text altered", "nightmail/licenses/AGPL-3.0.txt",
      "Version 3, 19 November 2007", "Version 3, 20 November 2007", "has sha256"),
     ("NOTICE.md no longer names the upstream tag commit", "nightmail/NOTICE.md",
@@ -170,6 +184,19 @@ MUTATIONS = [
      "Every release rebuilds the image and installs", "Versions change when the image is rebuilt. Every release rebuilds the image and installs", "still says 'Versions change when the image is rebuilt'"),
     ("README links a file that does not exist", "README.md",
      "](nightmail/NOTICE.md)", "](NOTICE.md)", "relative link 'NOTICE.md' does not exist"),
+]
+
+# (name, file, old text, new text): each of these must still PASS (exit 0), so that the rules above do not reject what is fine.
+ACCEPTED = [
+    ("octal --chmod on a single-file COPY", "nightmail/Dockerfile",
+     "COPY --from=image-files     /files/LICENSE      /opt/nightmail/LICENSE\n",
+     "COPY --from=image-files     --chmod=0644 /files/LICENSE      /opt/nightmail/LICENSE\n"),
+    ("symbolic --chmod without X", "nightmail/Dockerfile",
+     "COPY --from=image-files     /files/LICENSE      /opt/nightmail/LICENSE\n",
+     "COPY --from=image-files     --chmod=u=rw,go=r /files/LICENSE      /opt/nightmail/LICENSE\n"),
+    ("NOTICE.md copied straight from the build context into the final stage", "nightmail/Dockerfile",
+     "COPY --from=image-files     /files/NOTICE.md    /opt/nightmail/NOTICE.md\n",
+     "COPY --chmod=0644 NOTICE.md /opt/nightmail/NOTICE.md\n"),
 ]
 
 
@@ -238,6 +265,29 @@ def main():
                 print(f"FAIL  NOT caught: {name} (exit {rc}; expected a FAIL line containing {expect!r}); FAIL lines: {fail_lines or 'none'}")
             shutil.rmtree(tree)
         print(f"      {caught} of {len(MUTATIONS)} mutations caught")
+
+        # ---- variants that must still pass
+        accepted = 0
+        for n, (name, rel, old, new) in enumerate(ACCEPTED, 1):
+            tree = tmp / f"a{n}"
+            shutil.copytree(base, tree)
+            path = tree / rel
+            text = path.read_text(encoding="utf-8")
+            if text.count(old) != 1:
+                failures.append("accepted: " + name)
+                print(f"FAIL  accepted: {name}: the old text occurs {text.count(old)} times in {rel}, expected 1 (the table has drifted from the file)")
+                shutil.rmtree(tree)
+                continue
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            rc, out = run_checker(tree)
+            if rc == 0:
+                accepted += 1
+                print(f"ok    still passes: {name}")
+            else:
+                failures.append("accepted: " + name)
+                print(f"FAIL  wrongly rejected: {name} (exit {rc}); FAIL lines: {[l for l in out.splitlines() if l.startswith('FAIL')]}")
+            shutil.rmtree(tree)
+        print(f"      {accepted} of {len(ACCEPTED)} acceptable variants still pass")
 
         # ---- --history, on throwaway repositories (a copy of the tree, git init, fake identities)
         bad = "x@example.test"
