@@ -15,7 +15,7 @@ This is an unofficial Home Assistant app (called an add-on in older Home Assista
 
 ## First run, step by step
 
-**1. Add the app repository.** Skip this if it is already in your app store. Go to Settings > Apps > Install app, open the three-dot menu, choose Repositories, select Add, enter `<this repository's URL>` as the URL and select Add (menu path from the Home Assistant user documentation; the exact wording was not checked on a real system).
+**1. Add the app repository.** Skip this if it is already in your app store. Go to Settings > Apps > Install app, open the three-dot menu, choose Repositories, select Add, enter `https://github.com/thatguycleeb/nightmail-hassio` as the URL and select Add (menu path from the Home Assistant user documentation; the exact wording was not checked on a real system).
 
 **2. Install and set the address.** Find Nightmail in the app store (Settings > Apps > Install app) and install it. On the Configuration tab set `public_url` to the address you will use in the browser, for example `https://mail.example.com`. Give the origin only: scheme, host and optional port, no path. It must match the browser address exactly. If you will use your own issuer, also set `account_issuer` to its address now. Leave everything else as it is and start the app.
 
@@ -256,13 +256,13 @@ Home Assistant shows an update on the app's page; updates are manual unless you 
 
 ## What has and has not been verified
 
-**Verified** on a local Docker host (amd64), by an automated suite of several hundred checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer`, `default_ses_region`, `account_required_acr` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, the Docker health check (declared in the image, healthy after a first start, unhealthy while the database does not answer, healthy again afterwards, and no restart in between), and that sign-in start answers 503 while no client is configured.
+**Verified** on a local Docker host (amd64) and on GitHub's build runner (amd64, Docker 28.0.4, 2026-12-26), by the same automated suite of several hundred checks: building the image, a first start from empty storage, restarts, stopping in order (workers before the database), handling of the secrets (created once, mode 0600, not in logs or process arguments), generating the sign-in key and signing with it, the registration block, the sign-in watcher and its cleaning of hostile text, validation of the values of `public_url`, `allowed_subjects`, `account_id_token_alg`, `account_issuer`, `default_ses_region`, `account_required_acr` and the key option, the database and S3 storage (through Nightmail's own client), the recovery from the S3 409 error, a refusal to start when the root secret is missing, `/health` and `/health/ready`, the Docker health check (declared in the image, healthy after a first start, unhealthy while the database does not answer, healthy again afterwards, and no restart in between), and that sign-in start answers 503 while no client is configured.
 
 **Not verified:**
 
 - Signing in with a real OIDC issuer. It is unknown whether the hosted issuer `account.anoma.ly` accepts a client registration from a self-hosted installation. If it does not, use your own issuer, such as Authentik, Keycloak or Authelia. None of them has been tested.
 - The real Home Assistant Supervisor: options written through the UI, how it shows the Docker health state (starting, unhealthy) and what the Watchdog switch does with an unhealthy app, cold backups, restoring a backup, updates.
-- `aarch64`, slow hardware (start and stop times were measured only on a fast machine), and a start with a lot of stored data.
+- Running on `aarch64`: the image is built and published for it, but no test has started it. Also slow hardware (start and stop times were measured only on a fast machine), and a start with a lot of stored data.
 - Real Amazon SES sending, and a simulated send through the API: no email was sent in any test.
 - Running behind a tunnel or reverse proxy, including the sign-in rate limit.
 

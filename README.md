@@ -9,22 +9,24 @@ This repository is not affiliated with the Nightmail authors or with the Home As
 
 ## Status
 
-As of 2026-12-25 nothing has been tested on a real Home Assistant Supervisor or with a real OIDC sign-in provider.
-Whether the container image has been published yet is not recorded in this file: look at the Packages of this
-repository on GitHub (the publishing steps are in [`PUBLISHING.md`](PUBLISHING.md)); without a published image the app
-cannot be installed.
+As of 2026-12-27 nothing has been tested on a real Home Assistant Supervisor or with a real OIDC sign-in provider.
+Version 0.1.0 of the container image was published on 2026-12-26 as `ghcr.io/thatguycleeb/app-nightmail`: one
+multi-arch image for `amd64` and `aarch64`, in public packages (see the Packages of this repository on GitHub; the
+publishing steps are in [`PUBLISHING.md`](PUBLISHING.md)). Its keyless Cosign signatures were verified on 2026-12-27
+against the signer `build-app.yaml` on `main` of this repository.
 
-- Verified: building the image and running it on a local Docker host (amd64) with an automated suite of several
-  hundred checks: first start, restarts, ordered shutdown, secrets handling, the sign-in setup helpers, option
-  validation, the database, S3 storage and the health endpoints.
+- Verified: building the image and running it with an automated suite of several hundred checks (first start,
+  restarts, ordered shutdown, secrets handling, the sign-in setup helpers, option validation, the database, S3
+  storage and the health endpoints), on a local Docker host and on GitHub's build runner (both amd64).
 - Not verified: signing in with a real OIDC issuer, the real Supervisor (options, the Docker health state and the Watchdog switch, cold backups, restore,
-  updates), `aarch64`, slow hardware, and any real or simulated mail sending.
+  updates), running on `aarch64` (it is built and published, but no test has started it), slow hardware, and any
+  real or simulated mail sending.
 
 The full list is in the section "What has and has not been verified" of [`nightmail/DOCS.md`](nightmail/DOCS.md).
 
 ## Add the repository to Home Assistant
 
-This works once the repository is public. You need administrator rights and Home Assistant Operating System.
+The repository is public. You need administrator rights and Home Assistant Operating System.
 
 1. Go to **Settings** > **Apps** > **Install app**.
 2. Select **Menu** (three dots) > **Repositories** > **Add**.
